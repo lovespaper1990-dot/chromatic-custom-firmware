@@ -3,16 +3,11 @@
 module QSPI_Slave(
     input               QSPI_CLK,
     input               QSPI_CS,
-    input               QSPI_MOSI,
+    inout               QSPI_MOSI,
     inout               QSPI_MISO,
-    input               QSPI_WP,
-    input               QSPI_HD,
-    input               AUD_MCLK,
-    input               AUDIO_ENABLE,
-    input      [6:0]    WHEEL,
+    inout               QSPI_WP,
+    inout               QSPI_HD,
 
-    input      [15:0]   LEFT,
-    input      [15:0]   RIGHT,
     
     output              qMenuInit,
     output              qDataValid,
@@ -20,70 +15,17 @@ module QSPI_Slave(
     output  reg [31:0]  qAddress = 'd0,
     output  reg [9:0]   qLength = 'd0,
     output  reg         qCommand = 'd0,
-    output  reg         qOsdWrite = 0,
+    output  reg         qMemoryWrite = 0,
+    input               upload_permitted,
+    input               upload_busy,
+    input        [7:0]  upload_completed,
+    input               virtual_block_ready,
+    input       [15:0]  virtual_block_sequence,
+    output reg   [9:0]  virtual_read_address = 0,
+    input        [7:0]  virtual_read_data,
     input               snapshot_miso,
     input               snapshot_drive
 );
-
-    // Command 0x015 and the 44.1 kHz phase increment follow Jokippo's
-    // chromatic_fpga_bt protocol. Each read returns interleaved S16_LE PCM.
-    localparam CMD_AUDIO = 10'h015;
-    localparam CMD_WHEEL = 10'h016;
-    // The codec holds its reading between I2C polls. Require consecutive
-    // synchronized samples to agree before exposing all seven bits together.
-    reg [6:0] wheel_sync1 = 127, wheel_sync2 = 127, wheel_last = 127, wheel_value = 127;
-    always @(posedge QSPI_CLK) begin
-        wheel_sync1 <= WHEEL;
-        wheel_sync2 <= wheel_sync1;
-        wheel_last <= wheel_sync2;
-        if (wheel_last == wheel_sync2) wheel_value <= wheel_sync2;
-    end
-    reg wheel_xfer = 0;
-    reg [31:0] wheel_shift = 0;
-    localparam AF_BITS = 11;
-    reg [31:0] audio_ram [0:(1 << AF_BITS)-1];
-    reg [AF_BITS:0] write_ptr = 0, read_ptr = 0;
-    reg [AF_BITS:0] write_gray = 0, read_gray = 0;
-    reg [AF_BITS:0] write_sync1 = 0, write_sync2 = 0;
-    reg [AF_BITS:0] read_sync1 = 0, read_sync2 = 0;
-    wire [AF_BITS:0] next_write = write_ptr + 1'b1;
-    wire [AF_BITS:0] next_read = read_ptr + 1'b1;
-    wire [AF_BITS:0] next_read_gray = (next_read >> 1) ^ next_read;
-    wire fifo_full = (write_gray == {~read_sync2[AF_BITS:AF_BITS-1], read_sync2[AF_BITS-2:0]});
-
-    // 8.388608 MHz * 22579200 / 2^32 = 44100 stereo frames per second.
-    reg [31:0] phase = 0;
-    wire [32:0] next_phase = {1'b0,phase} + 33'd22579200;
-    // Clear both FIFO domains when switching back to the analog output.
-    // Each domain releases reset only after two local clock edges.
-    reg [1:0] enable_write = 0, enable_read = 0;
-    always @(posedge AUD_MCLK or negedge AUDIO_ENABLE)
-        if (!AUDIO_ENABLE) enable_write <= 0;
-        else enable_write <= {enable_write[0], 1'b1};
-    always @(posedge QSPI_CLK or negedge AUDIO_ENABLE)
-        if (!AUDIO_ENABLE) enable_read <= 0;
-        else enable_read <= {enable_read[0], 1'b1};
-
-    always @(posedge AUD_MCLK) begin
-        phase <= next_phase[31:0];
-        if (enable_write[1] && next_phase[32] && !fifo_full)
-            audio_ram[write_ptr[AF_BITS-1:0]] <= {LEFT[7:0], LEFT[15:8], RIGHT[7:0], RIGHT[15:8]};
-    end
-    always @(posedge AUD_MCLK or negedge enable_write[1]) begin
-        if (!enable_write[1]) begin
-            write_ptr <= 0;
-            write_gray <= 0;
-            read_sync1 <= 0;
-            read_sync2 <= 0;
-        end else begin
-            read_sync1 <= read_gray;
-            read_sync2 <= read_sync1;
-            if (next_phase[32] && !fifo_full) begin
-                write_ptr <= next_write;
-                write_gray <= (next_write >> 1) ^ next_write;
-            end
-        end
-    end
 
     reg qAddReady = 'd0;
     reg qLenReady = 'd0;
@@ -101,91 +43,85 @@ module QSPI_Slave(
 
     reg [7:0] qCycleCount = 'd0;
 
+    // Cart commands carry a nonzero sequence and may write only while a
+    // virtual load is prepared, and only inside its ROM/RAM allocation.
+    (* ASYNC_REG = "TRUE" *) reg [1:0] upload_allowed_sync = 0;
+    (* ASYNC_REG = "TRUE" *) reg [1:0] upload_busy_sync = 0;
+    (* ASYNC_REG = "TRUE" *) reg [1:0] virtual_ready_sync = 0;
+    always @(posedge QSPI_CLK) begin
+        upload_allowed_sync <= {upload_allowed_sync[0], upload_permitted};
+        upload_busy_sync <= {upload_busy_sync[0], upload_busy};
+        virtual_ready_sync <= {virtual_ready_sync[0], virtual_block_ready};
+    end
+    wire upload_header = qCommand && qLength == 10'd1023 &&
+        upload_allowed_sync[1] && !qAddress[31] && !qAddress[23] &&
+        qAddress[30:24] != 0 && qAddress[9:0] == 0 &&
+        qAddress[22:0] >= 23'h080000 && qAddress[22:0] < 23'h4a0000;
     // Hold the command class through CS deassertion for the PSRAM writer.
     // A bit error in a snapshot command must not classify it as an OSD write.
     wire osd_header = qCommand && qLength == 10'd1023 &&
                       qAddress[31:10] < 22'd45 && qAddress[9:0] == 0;
     always @(posedge QSPI_CLK)
         if (!QSPI_CS) begin
-            if (qCycleCount == 0) qOsdWrite <= 0;
-            else if (qCycleCount == 43) qOsdWrite <= osd_header;
+            if (qCycleCount == 0) qMemoryWrite <= 0;
+            else if (qCycleCount == 43) qMemoryWrite <= osd_header || upload_header;
         end
 
     reg qMenuInit1 = 1'd0;
     reg qMenuInit2 = 1'd0;
     assign qMenuInit = qMenuInit2;
 
-    reg audio_xfer = 0;
-    // Discard a transfer interrupted by mute, even if the master stops its
-    // clock and continues the command after the console wakes.
-    reg audio_xfer_live = 0;
-    always @(posedge QSPI_CLK or negedge enable_read[1])
-        if (!enable_read[1]) audio_xfer_live <= 0;
-        else if (!QSPI_CS && qLenReady) audio_xfer_live <= !qCommand && qLength == CMD_AUDIO;
-    reg audio_bit = 0;
-    reg [4:0] bit_index = 0;
-    reg [30:0] shift_audio = 0;
-    reg have_sample = 0;
-    reg [31:0] head_sample;
-    // The last bit is launched when bit_index is 31 and sampled one edge
-    // later. An interrupted frame remains at the FIFO head for a retry.
-    wire pop_frame = !QSPI_CS && audio_xfer_live && audio_xfer && qCycleCount >= 18 &&
-                     bit_index == 0 && have_sample;
-    wire prefetch_next = !QSPI_CS && audio_xfer && bit_index == 31 && have_sample;
-    wire [AF_BITS-1:0] prefetch = prefetch_next ? next_read[AF_BITS-1:0] : read_ptr[AF_BITS-1:0];
-    wire fifo_empty = (pop_frame ? next_read_gray : read_gray) == write_sync2;
-
-    // Synchronous RAM read port, independent of the audio capture clock.
-    always @(posedge QSPI_CLK)
-        head_sample <= audio_ram[prefetch];
-    always @(posedge QSPI_CLK or negedge enable_read[1]) begin
-        if (!enable_read[1]) begin
-            read_ptr <= 0;
-            read_gray <= 0;
-            write_sync1 <= 0;
-            write_sync2 <= 0;
-        end else begin
-            write_sync1 <= write_gray;
-            write_sync2 <= write_sync1;
-            if (pop_frame) begin
-                read_ptr <= next_read;
-                read_gray <= next_read_gray;
-            end
-        end
+    // ChroMagic virtual SRAM block and uploader status. The payload starts
+    // after a 12-byte header. Preserve the upstream dummy-clock alignment.
+    wire upload_status_read = !qCommand && qLength == 10'h155 && qAddress == 32'h43420800;
+    wire virtual_block_read = !qCommand && qLength == 10'h155 && qAddress == 32'h43421000;
+    reg [11:0] response_nibble_index = 0;
+    reg [3:0] response_nibble = 0;
+    reg response_drive = 0;
+    reg response_ready = 0;
+    reg [15:0] response_sequence = 0;
+    reg [7:0] response_byte;
+    always @* begin
+        case (response_nibble_index[11:1])
+            0: response_byte = "C";
+            1: response_byte = "B";
+            2: response_byte = 8'd1;
+            3: response_byte = {7'd0, response_ready};
+            4: response_byte = response_sequence[7:0];
+            5: response_byte = response_sequence[15:8];
+            6: response_byte = 8'd0;
+            7: response_byte = 8'd4;
+            8, 9, 10, 11: response_byte = 8'd0;
+            default: response_byte = virtual_read_data;
+        endcase
     end
-
-    // The ESP samples on rising clocks. Launch the first bit at the end
-    // of the seven dummy clocks so that it is stable at the first data clock.
-    always @(posedge QSPI_CLK or posedge QSPI_CS) begin
+    always @(negedge QSPI_CLK or posedge QSPI_CS) begin
         if (QSPI_CS) begin
-            bit_index <= 0;
-            audio_xfer <= 0;
-            wheel_xfer <= 0;
-        end else begin
-            if (qLenReady && !qCommand && qLength == CMD_WHEEL) begin
-                wheel_xfer <= 1;
-                wheel_shift <= {8'h57, 1'b0, wheel_value, 1'b1, ~wheel_value, 8'ha6};
-            end else if (wheel_xfer && qCycleCount >= 18)
-                wheel_shift <= {wheel_shift[30:0], 1'b0};
-            if (qLenReady && !qCommand && qLength == CMD_AUDIO)
-                audio_xfer <= 1;
-            if (audio_xfer && qCycleCount >= 17) begin
-                if (bit_index == 0) begin
-                    have_sample <= !fifo_empty;
-                    audio_bit <= fifo_empty ? 1'b0 : head_sample[31];
-                    shift_audio <= fifo_empty ? 31'b0 : head_sample[30:0];
-                end else begin
-                    audio_bit <= shift_audio[30];
-                    shift_audio <= {shift_audio[29:0], 1'b0};
-                end
-                bit_index <= bit_index + 1'b1;
+            response_nibble_index <= 0;
+            response_nibble <= 0;
+            response_drive <= 0;
+            response_ready <= 0;
+            response_sequence <= 0;
+            virtual_read_address <= 0;
+        end else if (qCycleCount >= 46 &&
+                     ((upload_status_read && response_nibble_index < 16) ||
+                      (virtual_block_read && response_nibble_index < 2072))) begin
+            response_drive <= 1;
+            if (response_nibble_index == 0) begin
+                response_ready <= virtual_block_read ? virtual_ready_sync[1] : !upload_busy_sync[1];
+                response_sequence <= virtual_block_read ? virtual_block_sequence : {8'd0, upload_completed};
             end
-        end
+            response_nibble <= response_nibble_index[0] ? response_byte[3:0] : response_byte[7:4];
+            if (response_nibble_index[0] && response_nibble_index >= 25)
+                virtual_read_address <= virtual_read_address + 1'b1;
+            response_nibble_index <= response_nibble_index + 1'b1;
+        end else response_drive <= 0;
     end
-
-    assign QSPI_MISO = snapshot_drive ? snapshot_miso :
-                       !QSPI_CS && wheel_xfer && qCycleCount >= 18 ? wheel_shift[31] :
-                       !QSPI_CS && audio_xfer && qCycleCount >= 18 ? (audio_bit & audio_xfer_live) : 1'bz;
+    assign QSPI_HD = !QSPI_CS && response_drive ? response_nibble[3] : 1'bz;
+    assign QSPI_WP = !QSPI_CS && response_drive ? response_nibble[2] : 1'bz;
+    assign QSPI_MOSI = !QSPI_CS && response_drive ? response_nibble[0] : 1'bz;
+    assign QSPI_MISO = !QSPI_CS && response_drive ? response_nibble[1] :
+                       snapshot_drive ? snapshot_miso : 1'bz;
 
     always@(posedge QSPI_CLK or posedge QSPI_CS)
     begin
@@ -232,7 +168,7 @@ module QSPI_Slave(
                 qAddReady <= 1'd0;
                 
             // QSPI data
-            if(qOsdWrite && qCycleCount >= 46)
+            if(qMemoryWrite && qCycleCount >= 46)
             begin
                 qCyclePhase      <= ~qCyclePhase;
                 if(qCyclePhase)

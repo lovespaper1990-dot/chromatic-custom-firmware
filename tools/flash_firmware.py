@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and install the paired Chromatic dev6.2 test firmware.
+"""Validate and install the paired Chromatic v4.6-d7S3.2 local test firmware.
 
 Platform launchers prepare dependencies. --check and --dry-run never probe USB.
 """
@@ -25,10 +25,10 @@ import time
 from typing import Sequence
 import uuid
 
-VERSION = "4.6-dev6.2-test"
+VERSION = "v4.6-d7S3.2"
 EXPECTED_HASHES = {
-    "fpga/evt1_x2.fs": "ee797b615c4a043056a7dc94ee6cb08db6e109057c937f802a4fa575872c7f9c",
-    "esp32/mcu_fw.bin": "4a3d01a3e2a97a00eb23cc362a14c9a2934210f10c66cd82262613a3c664413e",
+    "fpga/evt1_x2.fs": "52e22c4486e47cea5ad79b1c1053c52ec0e1030e0c251f528a632cdec232c8d0",
+    "esp32/mcu_fw.bin": "d430538c7f3f8b30d6b7e1f3393c6b91205697654586942739d9141484204ad1",
 }
 MCU_OFFSET = 0x10000
 PARTITION_OFFSET = 0x8000
@@ -37,7 +37,7 @@ FLASH_BYTES = 4 * 1024 * 1024
 DISCLAIMER = """这是非官方、个人分享的开源固件，属于开发测试版。
 本版本按现状提供，作者和分享者不保证兼容性、稳定性或可恢复性。
 刷写可能造成设备异常、数据丢失或实体卡带原生存档损坏，使用者自行评估并承担风险。
-请先备份 microSD 的整个 SNAP 文件夹和重要游戏进度。
+请先备份 microSD 的 SNAP、SNAPV 文件夹和游戏的普通存档。
 请确认当前仅连接一台 Chromatic，并断开其他 GWU2X 编程器。
 """
 
@@ -66,14 +66,14 @@ def checked_path(root: Path, relative: str) -> Path:
     if not path.resolve().is_relative_to(root.resolve()):
         raise InstallError("校验清单中的文件超出了固件包目录。")
     if not path.is_file():
-        raise InstallError(f"固件包缺少文件 {relative}，请重新解压完整的 Release ZIP。")
+        raise InstallError(f"固件包缺少文件 {relative}，请重新获取完整本地测试包。")
     return path
 
 
 def validate_package(root: Path) -> dict[str, Path]:
     manifest = root / "SHA256SUMS"
     if not manifest.is_file():
-        raise InstallError("缺少 SHA256SUMS。请下载包含固件的 Release ZIP，再解压运行。")
+        raise InstallError("缺少 SHA256SUMS。请重新获取完整本地测试包。")
     entries = {}
     names = set()
     for line in manifest.read_text(encoding="utf-8").splitlines():
@@ -86,7 +86,7 @@ def validate_package(root: Path) -> dict[str, Path]:
         names.add(name.casefold())
         path = checked_path(root, name)
         if hashlib.sha256(path.read_bytes()).hexdigest() != digest.lower():
-            raise InstallError(f"文件校验失败 {name}，请重新下载和解压。")
+            raise InstallError(f"文件校验失败 {name}，请重新获取完整本地测试包。")
         entries[name] = path
     for name, expected in EXPECTED_HASHES.items():
         if name not in entries or hashlib.sha256(entries[name].read_bytes()).hexdigest() != expected:
@@ -347,6 +347,15 @@ def ensure_fpga(output: str):
         raise InstallError("无法确认 GW5A-25 FPGA 型号，已停止刷写。")
 
 
+def fpga_args(program: str, probe: Probe) -> list[str]:
+    args = [program, "--cable", "gwu2x"]
+    # On this macOS setup GWU2X enumerates but probing it by bus address
+    # fails. The caller still checks for exactly one cable before any write.
+    if sys.platform != "darwin":
+        args.extend(("--busdev-num", probe.selector))
+    return args
+
+
 def install(root: Path, entries: dict[str, Path], program: str, requested_port: str | None):
     with flash_lock():
         commands = Commands(root)
@@ -354,7 +363,7 @@ def install(root: Path, entries: dict[str, Path], program: str, requested_port: 
             print("正在识别掌机与编程接口。", flush=True)
             probe = discover_probe(commands, program)
             port = choose_port(requested_port)
-            selector = [program, "--cable", "gwu2x", "--busdev-num", probe.selector]
+            selector = fpga_args(program, probe)
             ensure_fpga(commands.run(selector + ["--detect"], timeout=30))
             print("正在核对 ESP32 和现有分区布局。", flush=True)
             commands.phase("read-partition-table")
@@ -405,9 +414,10 @@ def main(argv=None) -> int:
         entries = validate_package(root)
         if arguments.dry_run:
             print("离线校验已通过，执行刷写时会先识别唯一掌机、GW5A-25 和现有分区表。")
-            print("步骤一 openFPGALoader --cable gwu2x --busdev-num <检测值> --detect")
+            address = "" if sys.platform == "darwin" else " --busdev-num <检测值>"
+            print(f"步骤一 openFPGALoader --cable gwu2x{address} --detect")
             print("步骤二 esptool --chip esp32 --port <掌机串口> read_flash 0x8000 0xc00 <本机临时文件>")
-            print("步骤三 openFPGALoader --cable gwu2x --busdev-num <检测值> --write-flash --verify --reset fpga/evt1_x2.fs")
+            print(f"步骤三 openFPGALoader --cable gwu2x{address} --write-flash --verify --reset fpga/evt1_x2.fs")
             print("步骤四 esptool --chip esp32 --port <掌机串口> --after hard_reset write_flash 0x10000 esp32/mcu_fw.bin")
             return 0
         program = check_dependencies(root)

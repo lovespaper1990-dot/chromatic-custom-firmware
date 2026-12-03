@@ -43,6 +43,11 @@ module gb (
     output ext_bus_a15,
     output cart_rd,
     output cart_wr,
+    output cart_wr_pulse,
+    input cart_wait,
+    input virtual_cart_mode,
+    input virtual_quiesce,
+    output virtual_quiesced,
     input [7:0] cart_do,
     output [7:0] cart_di,
     input  cart_oe,
@@ -268,7 +273,7 @@ wire vram_cpu_allow;
 wire [7:0] joy_do;
 wire [7:0] sb_o;
 wire [7:0] timer_do;
-wire [7:0] video_do;
+wire [7:0] video_reg_do, video_oam_do;
 wire [7:0] audio_do;
 wire [7:0] boot_do;
 wire [7:0] vram_do;
@@ -321,6 +326,14 @@ always @(posedge clk_sys) begin
 // the DMA-addressed boot ROM can override these ranges independently.
 wire cpu_reads_cartridge = sel_ext_bus && !irq_ack && !sel_boot_rom &&
                            !(isGBC && sel_wram) && !(!isGBC && ext_bus_wram_sel);
+// VRAM and OAM occupy disjoint CPU address ranges. Keep LCD access
+// permission on the last mux, preserving IRQ and DMA boot-ROM priority.
+wire cpu_reads_vram = sel_vram && !irq_ack && !sel_boot_rom;
+wire cpu_reads_oam = sel_video_oam && oam_cpu_allow && !irq_ack;
+// KEY0, KEY1 and VBK share the FF4x video window. Keep their priority
+// while placing the remaining video register reads on the final data mux.
+wire cpu_reads_video_reg = sel_video_reg && !irq_ack &&
+                           !(isGBC && sel_vram_bank) && !sel_key0 && !sel_key1;
 wire [7:0] cpu_internal_di =
         irq_ack?irq_vec:
         sel_if?{3'b111, if_r}:  // interrupt flag register
@@ -334,13 +347,10 @@ wire [7:0] cpu_internal_di =
         sel_sb?sb_o:                // serial transfer data register
         sel_sc?sc_r:                // serial transfer control register
         sel_timer?timer_do:     // timer registers
-        sel_video_reg?video_do: // video registers
-        (sel_video_oam&&oam_cpu_allow)?video_do: // video object attribute memory
         sel_audio?audio_do:                                // audio registers
         sel_boot_rom?boot_do:                             // boot rom
         isGBC&sel_wram ? wram_do:                         // wram on GBC
         sel_ext_bus?wram_do:                              // DMG external WRAM after the cartridge mux
-        (sel_vram&&vram_cpu_allow)?(isGBC&&vram_bank)?vram1_do:vram_do:       // vram (GBC bank 0+1)
         sel_zpram?zpram_do:     // zero page ram
         sel_ie?ie_r:  // interrupt enable register
         sel_FF72?FF72: // unused register, all bits read/write
@@ -349,7 +359,11 @@ wire [7:0] cpu_internal_di =
         sel_FF75?{1'b1,FF75, 4'b1111}: // unused register, bits 4-6 read/write
         sel_FF50?{6'b0, fast_boot_en, boot_gba_en}: // MiSTer special instruction register 
         8'hff;
-wire [7:0] cpu_di = cpu_reads_cartridge ? cart_do : cpu_internal_di;
+wire [7:0] cpu_di = cpu_reads_cartridge ? cart_do :
+                     cpu_reads_oam ? video_oam_do :
+                     cpu_reads_video_reg ? video_reg_do :
+                     cpu_reads_vram ? (vram_cpu_allow ? ((isGBC && vram_bank) ? vram1_do : vram_do) : 8'hff) :
+                     cpu_internal_di;
 
 wire cpu_wr_n;
 wire cpu_rd_n;
@@ -361,6 +375,24 @@ wire ce_cpu = cpu_speed ? ce_2x:ce;
 // when hdma is enabled stop CPU (GBC). Finish read/write before stopping CPU
 wire hdma_cpu_stop = (isGBC & hdma_active & cpu_rd_n & cpu_wr_n);
 wire cpu_clken = ~hdma_cpu_stop & ce_cpu;
+wire dma_cart_wait = cart_wait & DMA_on;
+wire ce_cpu_dma_ready = ce_cpu & ~dma_cart_wait;
+wire cpu_cart_owned_by_dma = virtual_cart_mode && DMA_on &&
+                            (sel_rom || sel_cram) && !sel_boot_rom;
+wire cpu_cart_wait = (cart_wait && !DMA_on) || cpu_cart_owned_by_dma;
+// T2 is the CPU's WAIT boundary. Grant cache ownership only after the
+// current access is ready, then keep that grant while the core is held.
+// Flushing can stall the same cartridge bus after ownership is granted.
+// Let cartridge writes finish before holding T2 so their strobe can retire.
+wire virtual_cpu_held = virtual_cart_mode && virtual_quiesce && TSTATEo == 3'd2 && !cart_wr;
+reg virtual_pause_granted = 1'b0;
+always @(posedge clk_sys) begin
+    if (reset_ss || !virtual_cpu_held || DMA_on)
+        virtual_pause_granted <= 1'b0;
+    else if (!cart_wait)
+        virtual_pause_granted <= 1'b1;
+end
+assign virtual_quiesced = virtual_cpu_held && virtual_pause_granted && !DMA_on && !reset_ss;
 
 reg reset_r  = 1;
 
@@ -376,7 +408,7 @@ assign SS_Top_BACK[54] = old_cpu_wr_n;
 
 always @(posedge clk_sys) begin
     if(reset_ss) old_cpu_wr_n <= SS_Top[54]; // 1'b0
-    else if (ce_cpu) old_cpu_wr_n <= cpu_wr_n;
+    else if (ce_cpu && !cpu_cart_owned_by_dma) old_cpu_wr_n <= cpu_wr_n;
 end
 assign cpu_wr_n_edge = ~(old_cpu_wr_n & ~cpu_wr_n);
 
@@ -389,7 +421,7 @@ GBse cpu (
     .RESET_n           ( !reset_ss        ),
     .CLK_n             ( clk_sys         ),
     .CLKEN             ( cpu_clken       ),
-    .WAIT_n            ( 1'b1            ),
+    .WAIT_n            ( !(cpu_cart_wait || virtual_cpu_held) ),
     .INT_n             ( irq_n           ),
     .NMI_n             ( 1'b1            ),
     .BUSRQ_n           ( 1'b1            ),
@@ -792,6 +824,7 @@ video video (
     .clk         ( clk_sys       ),
     .ce          ( ce            ),   // 4Mhz
     .ce_cpu      ( ce_cpu        ),   //can be 2x in cgb double speed mode
+    .dma_wait    ( dma_cart_wait    ),
     .isGBC       ( isGBC         ),
     .isGBC_mode  ( isGBC_mode    ),  //enable GBC mode during bootstrap rom
     .megaduck    ( megaduck      ),
@@ -813,7 +846,8 @@ video video (
     .cpu_addr    ( cpu_addr[7:0] ),
     .cpu_wr      ( !cpu_wr_n_edge ),
     .cpu_di      ( cpu_do        ),
-    .cpu_do      ( video_do      ),
+    .cpu_reg_do  ( video_reg_do  ),
+    .cpu_oam_do  ( video_oam_do  ),
     
     .lcd_on      ( lcd_on_int        ),
     .lcd_clkena  ( lcd_clkena_int),
@@ -888,8 +922,9 @@ wire [7:0] vram_di = (hdma_read_wram_bus) ? wram_do :
                         (hdma_read_ext_bus) ? ext_bus_di :
                         cpu_do;
 
-wire vram_wren = video_rd?1'b0:!vram_bank&&((hdma_rd&&isGBC)||cpu_wr_vram);
-wire vram1_wren = video_rd?1'b0:vram_bank&&((hdma_rd&&isGBC)||cpu_wr_vram);
+wire vram_write_ready = (hdma_rd && isGBC) ? !dma_cart_wait : cpu_wr_vram;
+wire vram_wren = video_rd?1'b0:!vram_bank&&vram_write_ready;
+wire vram1_wren = video_rd?1'b0:vram_bank&&vram_write_ready;
 
 wire [15:0] hdma_target_addr;
 wire [12:0] vram_addr = video_rd?video_addr:(hdma_rd&&isGBC)?hdma_target_addr[12:0]:(dma_rd&&dma_sel_vram)?dma_addr[12:0]:cpu_addr[12:0];
@@ -950,10 +985,17 @@ end
 // -------------------------- HDMA engine(GBC) ------------------------
 // --------------------------------------------------------------------
 
+wire hdma_vram_wait = virtual_cart_mode && hdma_rd && video_rd;
+wire hdma_cpu_write = sel_hdma && !cpu_wr_n_edge;
+wire hdma_cpu_bus_wait = virtual_cart_mode && !hdma_rd &&
+                        (sel_rom || sel_cram) && !sel_boot_rom &&
+                        (!cpu_rd_n || !cpu_wr_n);
+wire hdma_ce = (ce_cpu_dma_ready && !hdma_vram_wait && !hdma_cpu_bus_wait)
+               || (virtual_cart_mode && ce_cpu && hdma_cpu_write);
 hdma hdma(
     .reset            ( reset_ss         ),
     .clk                  ( clk_sys       ),
-    .ce                ( ce_cpu         ),
+    .ce                ( hdma_ce ),
     .speed               ( cpu_speed     ),
     
     // cpu register interface
@@ -1189,6 +1231,8 @@ assign cart_rd = DMA_on ? cart_sel :
                  !cpu_rd_n && (sel_cram || (sel_rom && !sel_boot_rom));
 wire cart_wrold = cart_sel & ext_bus_wr;
 assign cart_wr = cart_sel & WRITE_CYCLE &  ~hdma_read_ext_bus & ~dma_read_ext_bus;
+assign cart_wr_pulse = cart_sel & ~cpu_wr_n_edge &
+                       ~hdma_read_ext_bus & ~dma_read_ext_bus;
 
 
 assign DMA_on = hdma_read_ext_bus | dma_read_ext_bus;

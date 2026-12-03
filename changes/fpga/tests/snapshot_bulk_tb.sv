@@ -1,9 +1,17 @@
 `timescale 1ns/1ps
-module snapshot_bulk_tb #(parameter RAM_CODE = 0);
+module snapshot_bulk_tb #(parameter RAM_CODE = 0, parameter VIRTUAL = 0);
 `ifdef GOWIN_PRIMITIVES
     GSR GSR(.GSRI(1'b1));
 `endif
-    localparam WORDS = RAM_CODE == 3 ? 10341 : RAM_CODE == 2 ? 7269 : 6309;
+    localparam [1:0] VRAM = VIRTUAL == 1 ? 0 : RAM_CODE[1:0];
+    localparam [7:0] VTYPE = VIRTUAL == 2 ? (VRAM == 0 ? 8'h01 : 8'h03) :
+                             VIRTUAL == 3 ? (VRAM == 0 ? 8'h19 : 8'h1b) : 0;
+    localparam [1:0] EFFECTIVE_RAM = VIRTUAL ? VRAM : RAM_CODE[1:0];
+    localparam WORDS = EFFECTIVE_RAM == 3 ? 10341 : EFFECTIVE_RAM == 2 ? 7269 : 6309;
+    localparam [63:0] VIRTUAL_ID = VTYPE == 0 ? 64'h0000005344565301 :
+        {8'hff,VTYPE,8'd0,6'd0,VRAM,32'h44565302};
+    localparam [63:0] PHYSICAL_ID = {16'h1b03,RAM_CODE[7:0],40'd0};
+    localparam [25:0] CORE_BASE = 26'h3800000;
     reg clk = 0;
     always #30 clk = ~clk;
     reg reset = 1, supported = 1, command_toggle = 0;
@@ -11,8 +19,9 @@ module snapshot_bulk_tb #(parameter RAM_CODE = 0);
     reg [79:0] payload;
     wire reply_toggle;
     wire [79:0] reply;
-    reg core_busy = 0, core_req = 0, core_loaded = 0;
-    wire capture, restore, active, core_done;
+    reg core_busy = 0, core_req = 0, core_loaded = 0, virtual_source = VIRTUAL != 0;
+    reg [25:0] core_address = CORE_BASE;
+    wire capture, restore, active, core_done, core_abort;
     wire mem_toggle, mem_read;
     wire [13:0] mem_index;
     wire [63:0] mem_out;
@@ -21,24 +30,29 @@ module snapshot_bulk_tb #(parameter RAM_CODE = 0);
     reg [63:0] memory [0:WORDS-1];
     integer writes = 0;
     reg sclk = 0, cs = 1, mosi = 0;
-    wire miso, drive, spi_pin, osd_write, osd_data;
+    wire mosi_pin = mosi;
+    wire miso, drive, spi_pin, wp, hd, osd_write, osd_data;
     QSPI_Slave shared_spi(
-        .QSPI_CLK(sclk), .QSPI_CS(cs), .QSPI_MOSI(mosi), .QSPI_MISO(spi_pin),
-        .QSPI_WP(1'b0), .QSPI_HD(1'b0), .AUD_MCLK(clk), .AUDIO_ENABLE(1'b0),
-        .WHEEL(7'd0), .LEFT(16'd0), .RIGHT(16'd0),
-        .qOsdWrite(osd_write), .qDataValid(osd_data),
+        .QSPI_CLK(sclk), .QSPI_CS(cs), .QSPI_MOSI(mosi_pin), .QSPI_MISO(spi_pin),
+        .QSPI_WP(wp), .QSPI_HD(hd),
+        .qMemoryWrite(osd_write), .qDataValid(osd_data),
+        .upload_permitted(1'b0), .upload_busy(1'b0), .upload_completed(8'd0),
+        .virtual_block_ready(1'b0), .virtual_block_sequence(16'd0),
+        .virtual_read_data(8'd0),
         .snapshot_miso(miso), .snapshot_drive(drive)
     );
 
     snapshot_control #(.BULK(1), .STALL_BITS(14)) dut (
-        .clk(clk), .reset(reset), .supported(supported), .identity({16'h1b03,RAM_CODE[7:0],40'd0}),
+        .clk(clk), .reset(reset), .supported(supported),
+        .identity(PHYSICAL_ID), .virtual_source(virtual_source),
+        .virtual_type(VTYPE), .virtual_ram_code(VRAM),
         .cmd_toggle(command_toggle), .cmd(command), .cmd_data(payload),
         .reply_toggle(reply_toggle), .reply(reply), .capture(capture),
         .restore(restore), .core_busy(core_busy), .core_req(core_req),
-        .core_read(1'b0), .core_addr(26'd0), .core_out(64'h0000b0ca00000001),
+        .core_read(1'b0), .core_addr(core_address), .core_out(64'h0000b0ca00000001),
         .core_done(core_done), .mem_toggle(mem_toggle), .mem_index(mem_index),
         .mem_read(mem_read), .mem_out(mem_out), .mem_ack(ack), .mem_in(mem_in),
-        .core_loaded(core_loaded), .active(active), .debug_flags(16'd0),
+        .core_loaded(core_loaded), .active(active), .core_abort(core_abort), .debug_flags(16'd0),
         .spi_clk(sclk), .spi_cs(cs), .spi_mosi(mosi), .spi_miso(miso), .spi_drive(drive)
     );
     always @(posedge clk) if (mem_toggle != ack) begin
@@ -69,10 +83,58 @@ module snapshot_bulk_tb #(parameter RAM_CODE = 0);
     task block_cmd(input [6:0] op, input bit upload, input [15:0] start, input [7:0] result);
         status(op,{48'd0,7'd0,upload,start,8'd0},{1'b0,op},result);
     endtask
+    task reject_core_address(input [25:0] address);
+        integer previous_writes;
+        previous_writes = writes;
+        fork
+            status('h20,1,1,1);
+            begin
+                wait(capture);
+                @(negedge clk);
+                core_busy = 1;
+                core_req = 1;
+                core_address = address;
+                @(negedge clk);
+                core_req = 0;
+                if (core_abort !== 1'b1)
+                    $fatal(1,"invalid virtual core address %h not aborted", address);
+                core_busy = 0;
+            end
+        join
+        status('h20,0,0,3);
+        if (writes != previous_writes)
+            $fatal(1,"invalid virtual core write reached PSRAM");
+    endtask
+    task accept_last_core_word;
+        integer previous_writes;
+        previous_writes = writes;
+        fork
+            status('h20,1,1,1);
+            begin
+                wait(capture);
+                @(negedge clk);
+                core_busy = 1;
+                core_req = 1;
+                core_address = CORE_BASE + 2 * (WORDS - 1);
+                @(negedge clk);
+                core_req = 0;
+                wait(core_done);
+                @(negedge clk);
+                core_busy = 0;
+                if (writes != previous_writes + 1 || mem_index != WORDS-1)
+                    $fatal(1, "valid last word outside the base aperture");
+            end
+        join
+        // No header was written in this deliberately incomplete capture.
+        repeat (4) @(negedge clk);
+        status('h20,0,0,3);
+    endtask
 
     function automatic [63:0] pattern(input integer index, input bit loaded);
         if (index == 0) pattern = {32'hb0ca,31'd0,loaded};
-        else if (index == 64) pattern = {16'hc507,47'h1234abcd9876,loaded};
+        else if (index == 64) pattern = VTYPE != 0 ?
+            {16'hc509,VTYPE,6'd0,VRAM,16'd0,15'h1234,loaded} :
+            {VIRTUAL != 0 ? 16'hc508 : 16'hc507,47'h1234abcd9876,loaded};
         else pattern = 64'h5a00eb0721678ef4 ^ (64'd879633 * 64'(index)) ^ {63'd0,loaded};
     endfunction
     // Independent byte-oriented CRC reference, tested with the canonical vector.
@@ -157,6 +219,9 @@ module snapshot_bulk_tb #(parameter RAM_CODE = 0);
             end
             value = pattern(start+w,1);
             if (fault == 3 && w == 0) value[32] = ~value[32];
+            if (fault == 5 && w == 64) value[63:48] = VIRTUAL != 0 ? 16'hc507 : 16'hc508;
+            if (fault == 6 && w == 64) value[32] = ~value[32];
+            if (fault == 7 && w == 64) value[40] = ~value[40];
             for (integer b = 63; b >= 0; b--) begin
                 spi_bit(value[b], unused);
                 if (unused !== 1'bz) $fatal(1, "snapshot drove MISO during upload");
@@ -184,6 +249,7 @@ module snapshot_bulk_tb #(parameter RAM_CODE = 0);
         test_osd_header(11'h7ff,32'h40000,0); // outside OSD framebuffer
         test_osd_header(11'h7ff,32'd1024*44,1); // final real OSD row
         exchange('h20,5,{16'hfff3,32'h424c4b31,32'd0});
+        exchange('h20,3,{16'hfff1,VIRTUAL != 0 ? VIRTUAL_ID : PHYSICAL_ID});
         block_cmd('h23,0,0,4);
         block_cmd('h23,1,1,3);
         block_cmd('h23,1,16'((WORDS+127)&~127),3);
@@ -243,6 +309,29 @@ module snapshot_bulk_tb #(parameter RAM_CODE = 0);
         repeat (4) @(negedge clk);
         status('h20,0,0,0);
 
+        if (VIRTUAL != 0) begin
+            // A switch between sources revokes a complete staged image.
+            @(negedge clk); virtual_source = 0;
+            repeat (4) @(negedge clk);
+            exchange('h20,3,{16'hfff1,PHYSICAL_ID});
+            status('h20,2,2,4);
+            @(negedge clk); virtual_source = 1;
+            repeat (4) @(negedge clk);
+            status('h20,2,2,4);
+        end
+        block_cmd('h23,1,0,0);
+        spi_write_block(0,128,5);
+        block_cmd('h24,1,0,4);
+        status('h20,2,2,4);
+        if (VTYPE != 0) begin
+            for (integer fault = 6; fault < 8; ++fault) begin
+                block_cmd('h23,1,0,0);
+                spi_write_block(0,128,fault[2:0]);
+                block_cmd('h24,1,0,4);
+                status('h20,2,2,4);
+            end
+        end
+
         block_cmd('h23,1,0,0);
         spi_write_block(0,128,0);
         @(negedge clk); supported = 0;
@@ -250,6 +339,12 @@ module snapshot_bulk_tb #(parameter RAM_CODE = 0);
         supported = 1;
         block_cmd('h24,1,0,4);
         status('h20,2,2,4);
+        if (VIRTUAL != 0) begin
+            accept_last_core_word();
+            reject_core_address(CORE_BASE + (2 * WORDS));
+            reject_core_address(CORE_BASE + 26'h008000);
+            reject_core_address(CORE_BASE + 1'b1);
+        end
         $display("PASS: SPI bulk %0d words each way, partial final block, CRC/truncation/replay/ejection protection, full restore gate",WORDS);
         $finish;
     end

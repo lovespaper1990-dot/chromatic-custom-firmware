@@ -1,6 +1,23 @@
 # ModRetro Chromatic 定制固件
 
-**v4.6-d7S1 开发测试版**支持从 microSD 启动 GB/GBC，加入第一阶段 SD 即时存档。已在一台真机验证 SD 启动和单次 GB 保存。机主录像另展示 SD《坦克大战》关机重开后读档。三槽跨断电、GBC 快照与更多卡带仍待测试。选择前请看设备要求、备份和回退说明。
+**v4.6-d7S3.2 是非官方个人分享的开源测试版。** 支持从 microSD 启动兼容的 GB/GBC，增加标准 MBC1／非震动 MBC5 的三槽即时存档，并修复部分连续读档超时。已在 Mac 上完成 FPGA／ESP32 写入和真机验收。刷机前请备份普通存档、`SNAP` 和 `SNAPV`。
+
+[d7S3.2 下载与源码](https://github.com/lovespaper1990-dot/chromatic-custom-firmware/releases/tag/v4.6-d7S3.2) · [测试范围及免责](docs/4.6-d7S3.2-公开测试说明.md) · [给 AI 的安装说明](docs/4.6-d7S3.2-给AI的安装说明.md)
+
+## d7S3.2 源码与构建
+
+从发行页下载完整源码 tar.gz，或按标签递归检出 Git 子模块后应用定制文件。
+
+```sh
+git clone --branch v4.6-d7S3.2 --recurse-submodules https://github.com/lovespaper1990-dot/chromatic-custom-firmware.git
+cd chromatic-custom-firmware
+cp -Rp changes/fpga/. fpga/
+cp -Rp changes/mcu/. mcu/
+```
+
+FPGA 使用 Gowin FPGA Designer 1.9.12.04-1，对应 GW5A-EV25UG256CC1/I0 版本 A。设置 `GOWIN_SH` 或将 `gw_sh` 加入 PATH，运行 `./fpga/esp32t/build_evt1_x2.sh`。随附的构建配置使用 Place 1、Route 0、最大扇出 60。激活 ESP-IDF 5.3.0 后运行 `idf.py -C mcu build`。运行 `./verification/run.sh` 可重新执行主机及 FPGA 回归，需要 C 编译器、Python 3、Icarus Verilog 和 GHDL。
+
+## 早期发行版
 
 [d7S1 下载与源码](https://github.com/lovespaper1990-dot/chromatic-custom-firmware/releases/tag/v4.6-d7S1) · [d7S1 测试说明](docs/4.6-d7S1-公开测试说明.md)
 

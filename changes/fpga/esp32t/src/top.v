@@ -2,10 +2,8 @@
 
 
 module top #(
-    parameter ISSIMU=0,
-    // USB capture default: 1 = 320x288, 0 = native 160x144.
-    // The host can explicitly select either resolution regardless of this.
-    parameter UVC_DEFAULT_SCALE_2X=1'b1
+    parameter ISSIMU=0
+
 )
 (
     output              ADC_SEL,
@@ -59,10 +57,10 @@ module top #(
     output              ESP32_MCU_D11,  // D11 IO10 CC
     input               QSPI_CS,        // CS D10 IO5 CC
     input               QSPI_CLK,       // CLK D9 IO18 CC
-    input               QSPI_MOSI,      // D D8 IO23
+    inout               QSPI_MOSI,      // D D8 IO23
     inout               QSPI_MISO,      // Q D7 IO19
-    input               QSPI_WP,        // WP D6 IO22
-    input               QSPI_HD,        // HD D5 IO21 CC
+    inout               QSPI_WP,        // WP D6 IO22
+    inout               QSPI_HD,        // HD D5 IO21 CC
     output  reg         ESP32_MCU_D4,   // RXD
     input               ESP32_MCU_D3,   // TXD
 
@@ -135,7 +133,8 @@ module top #(
 
     wire [7:0] temperature;
     wire emulator_was_reset; // signal from emulator core, indicating a reset took place
-    wire appear_off = emulator_was_reset | POWER_ON_FPGA; // turn stuff off , alternatively could set CART_RST = ~POWER_ON_FPGA ...
+    wire maintenance_video_selected;
+    wire appear_off = (emulator_was_reset && !maintenance_video_selected) || POWER_ON_FPGA;
 
     // Cartridge power and isolation are sequenced below, independently of
     // emulator/menu resets and USB activity.
@@ -313,7 +312,6 @@ module top #(
     wire [22:0]       hGBAddress;
     wire              hGBWrite;
     wire [15:0]       hGBData;
-    wire capture_valid, capture_frame_start, capture_line_end;
 
 
     reg LCD_VSYNC_r1;
@@ -321,6 +319,120 @@ module top #(
         LCD_VSYNC_r1 <= LCD_VSYNC;
 
     reg memrst = 1'd1;
+    reg [1:0] cart_present_sync = 0;
+    wire virtual_session_g;
+    wire virtual_upload_permitted_g;
+    wire virtual_enable_h;
+    wire virtual_attempt_reset_h;
+    wire virtual_quiesce_h;
+    wire virtual_quiesced_h;
+    wire virtual_core_reset_h;
+    wire physical_snapshot_busy_h;
+    wire [2:0] virtual_mapper_select_h;
+    wire virtual_mbc1m_h;
+    wire virtual_mbc30_h;
+    wire [7:0] virtual_cart_type_h;
+    wire virtual_has_ram_h;
+    wire [3:0] virtual_ram_mask_h;
+    wire [8:0] virtual_rom_mask_h;
+    wire virtual_rtc_timestamp_toggle_h;
+    wire virtual_rtc_restore_write_h;
+    wire [2:0] virtual_rtc_restore_address_h;
+    wire [15:0] virtual_rtc_restore_data_h;
+    wire [28:0] virtual_rtc_state_h;
+    wire virtual_initialized_h;
+    wire virtual_save_dirty_h;
+    wire virtual_snapshot_request_toggle_g;
+    wire [6:0] virtual_snapshot_block_g;
+    wire [15:0] virtual_snapshot_sequence_g;
+    wire virtual_block_ready;
+    wire [15:0] virtual_block_sequence;
+    wire [9:0] virtual_read_address;
+    wire [7:0] virtual_read_data;
+    wire virtual_xrequest;
+    wire virtual_xread;
+    wire [22:0] virtual_xaddress;
+    wire [15:0] virtual_xwritedata;
+    wire [10:0] virtual_xlength;
+    wire virtual_xwrite_next;
+    wire virtual_xdone;
+    wire virtual_xread_valid;
+    wire [15:0] virtual_xreaddata;
+    wire cart_request_valid;
+    wire cart_request_ready;
+    wire [63:0] cart_request;
+    wire virtual_response_valid;
+    wire [2:0] virtual_response_operation;
+    wire [7:0] virtual_response_tag;
+    wire [3:0] virtual_response_status;
+    wire [2:0] virtual_response_count;
+    wire [31:0] virtual_response_data;
+    wire cart_response_ready;
+
+    (* ASYNC_REG = "TRUE" *) reg [1:0] virtual_session_f = 0;
+    (* ASYNC_REG = "TRUE" *) reg [1:0] virtual_session_h = 0;
+    always @(posedge fClk) virtual_session_f <= {virtual_session_f[0], virtual_session_g};
+    always @(posedge hClk) virtual_session_h <= {virtual_session_h[0], virtual_session_g};
+    wire isolate_physical_cart = virtual_session_h[1];
+
+    wire core_gb_lcd_clkena, core_gb_lcd_on, core_gb_lcd_vsync;
+    wire [1:0] core_gb_lcd_mode;
+    wire [14:0] core_gb_lcd_data;
+    wire core_frame_valid_h;
+    maintenance_video_mux u_maintenance_video_mux (
+        .hclk(hClk), .reset_h(~lock_o),
+        .maintenance_active_h((!cart_present_sync[1] && !virtual_enable_h) || virtual_attempt_reset_h),
+        .core_lcd_clkena(core_gb_lcd_clkena), .core_lcd_mode(core_gb_lcd_mode),
+        .core_lcd_on(core_gb_lcd_on), .core_lcd_vsync(core_gb_lcd_vsync),
+        .core_lcd_data(core_gb_lcd_data), .core_display_ready(!boot_rom_enabled),
+        .lcd_clkena(gb_lcd_clkena), .lcd_mode(gb_lcd_mode), .lcd_on(gb_lcd_on),
+        .lcd_vsync(gb_lcd_vsync), .lcd_data(gb_lcd_data),
+        .maintenance_selected(maintenance_video_selected), .core_frame_valid(core_frame_valid_h)
+    );
+
+    virtual_cart_link u_virtual_cart_link(
+        .virtual_enable_h(virtual_enable_h),
+        .virtual_attempt_reset_h(virtual_attempt_reset_h),
+        .virtual_quiesce_h(virtual_quiesce_h),
+        .virtual_quiesced_h(virtual_quiesced_h),
+        .virtual_core_reset_h(virtual_core_reset_h),
+        .physical_snapshot_busy_h(physical_snapshot_busy_h),
+        .virtual_mapper_select_h(virtual_mapper_select_h),
+        .virtual_mbc1m_h(virtual_mbc1m_h),
+        .virtual_mbc30_h(virtual_mbc30_h),
+        .virtual_cart_type_h(virtual_cart_type_h),
+        .virtual_has_ram_h(virtual_has_ram_h),
+        .virtual_ram_mask_h(virtual_ram_mask_h),
+        .virtual_rom_mask_h(virtual_rom_mask_h),
+        .virtual_rtc_timestamp_toggle_h(virtual_rtc_timestamp_toggle_h),
+        .virtual_rtc_restore_write_h(virtual_rtc_restore_write_h),
+        .virtual_rtc_restore_address_h(virtual_rtc_restore_address_h),
+        .virtual_rtc_restore_data_h(virtual_rtc_restore_data_h),
+        .virtual_rtc_state_h(virtual_rtc_state_h),
+        .virtual_initialized_h(virtual_initialized_h),
+        .virtual_save_dirty_h(virtual_save_dirty_h),
+        .virtual_snapshot_request_toggle_g(virtual_snapshot_request_toggle_g),
+        .virtual_snapshot_block_g(virtual_snapshot_block_g),
+        .virtual_snapshot_sequence_g(virtual_snapshot_sequence_g),
+        .cart_request_valid(cart_request_valid),
+        .cart_request_ready(cart_request_ready),
+        .virtual_response_valid(virtual_response_valid),
+        .virtual_response_operation(virtual_response_operation),
+        .virtual_response_tag(virtual_response_tag),
+        .virtual_response_status(virtual_response_status),
+        .virtual_response_count(virtual_response_count),
+        .virtual_response_data(virtual_response_data),
+        .cart_response_ready(cart_response_ready),
+        .gClk(gClk),
+        .hClk(hClk),
+        .lock_o(lock_o),
+        .boot_rom_enabled(boot_rom_enabled),
+        .core_frame_valid_h(core_frame_valid_h),
+        .session_g(virtual_session_g),
+        .upload_permitted_g(virtual_upload_permitted_g),
+        .request(cart_request),
+        .bist_ready_x(BIST_finished && !BIST_failed)
+    );
 
     reg LCD_EN1;
     reg LCD_EN0;
@@ -346,7 +458,6 @@ module top #(
 
     wire [31:0] debug_system;
     wire [15:0] system_control;
-    wire [17:0] capture_pixel;
     wire menuDisabled;
     wire standby;
     reg [1:0] standby_sync = 0;
@@ -363,10 +474,6 @@ module top #(
         .BTN_MENU(menuDisabled),
 
         .LCD_DB(LCD_DB),  
-        .capture_valid(capture_valid),
-        .capture_frame_start(capture_frame_start),
-        .capture_line_end(capture_line_end),
-        .capture_pixel(capture_pixel),
         .LCD_DOTCLK(LCD_DOTCLK),
         .LCD_ENABLE(LCD_ENABLE),
         .LCD_HSYNC(LCD_HSYNC),
@@ -381,7 +488,6 @@ module top #(
 
         .frameBlendEnable(system_control[1]),
         .colorCorrectionEnableLCD(system_control[2]),
-        .colorCorrectionEnableUVC(system_control[3]),
         .voltageLow(low_battery),
         .lowBattDispMode(system_control[14:13]),
         .showTimer(1'b0), //system_control[8]),
@@ -435,9 +541,8 @@ module top #(
         .AUD_RESET(AUD_RESET),
         .AUD_WCLK(AUD_WCLK),
 
-        .software_mute(system_control[0] | system_control[15]),
-        // Bluetooth needs the codec volume-pin ADC while analog PCM is silent.
-        .codec_power_down(system_control[0] && !system_control[15]),
+        .software_mute(system_control[0]),
+        .codec_power_down(system_control[0]),
         .pmic_sys_status(pmic_sys_status),
         .volume(volume),
         .temperature(temperature),
@@ -462,7 +567,16 @@ module top #(
         if(~lock_o)
             memrst <= 1'd1;
         else
-            memrst <= CART_DET_sr[17:2] == 16'h7FFF || CART_DET_sr[17:2] == 16'h8000;
+            memrst <= !virtual_session_f[1] &&
+                      (CART_DET_sr[17:2] == 16'h7FFF || CART_DET_sr[17:2] == 16'h8000);
+
+    // Cart insertion cannot reset RAM while a virtual session owns it.
+    // Disabling that session resets the cache state separately. At power-up
+    // start the virtual PSRAM requester after two local clock edges.
+    (* ASYNC_REG = "TRUE" *) reg [1:0] virtual_xclock_running = 2'b00;
+    always @(posedge xClk or negedge lock_o)
+        if (!lock_o) virtual_xclock_running <= 2'b00;
+        else virtual_xclock_running <= {virtual_xclock_running[0], 1'b1};
 
     wire snap_request, snap_read, snap_ack;
     wire [13:0] snap_index;
@@ -487,11 +601,20 @@ module top #(
         .QSPI_CS(QSPI_CS),
         .QSPI_WP(QSPI_WP),
         .QSPI_HD(QSPI_HD),
-        .AUDIO_ENABLE(system_control[15] && !standby),
-        .WHEEL(volume[6:0]),
-        .LEFT(system_control[0] ? 16'd0 : left),
-        .RIGHT(system_control[0] ? 16'd0 : right),
-        .AUD_MCLK(AUD_MCLK),
+        .virtual_block_ready(virtual_block_ready),
+        .virtual_block_sequence(virtual_block_sequence),
+        .virtual_read_address(virtual_read_address),
+        .virtual_read_data(virtual_read_data),
+        .virtual_xrequest(virtual_xrequest),
+        .virtual_xread(virtual_xread),
+        .virtual_xaddress(virtual_xaddress),
+        .virtual_xwritedata(virtual_xwritedata),
+        .virtual_xlength(virtual_xlength),
+        .virtual_xwrite_next(virtual_xwrite_next),
+        .virtual_xdone(virtual_xdone),
+        .virtual_xread_valid(virtual_xread_valid),
+        .virtual_xreaddata(virtual_xreaddata),
+        .virtual_upload_permitted(virtual_upload_permitted_g),
 
         .PS_CE_N(PS_CE_N),
         .PS_CLK(PS_CLK),
@@ -571,7 +694,7 @@ module top #(
     wire [14:0] scan_address;
     wire scan_complete, scan_read_n, scan_supported, scan_write_n, scan_write_active;
     wire [7:0] scan_write_data;
-    reg [1:0] cart_present_sync = 0, cart_reset_n_sync = 0;
+    reg [1:0] cart_reset_n_sync = 0;
     // memrst can last only one fast-clock cycle. Retain that event for the
     // scanner and release its reset on hClk before enabling a new snapshot.
     reg [1:0] scan_run_sync = 0;
@@ -591,7 +714,7 @@ module top #(
     always @(posedge hClk or posedge memrst) begin
         if (memrst) scan_ready <= 0;
         else scan_ready <= cartridge_ready && cart_present_sync[1] &&
-                           cart_reset_n_sync[1] && scan_run_sync[1];
+                           cart_reset_n_sync[1] && scan_run_sync[1] && !isolate_physical_cart;
     end
     snapshot_cart u_snapshot_cart (
         .clk(hClk), .ready(scan_ready), .data(core_cart_d_in),
@@ -602,17 +725,17 @@ module top #(
     cartridge_interface u_cartridge_interface (
         .clk(hClk),
         .reset_n(cartridge_reset_sync[1]),
-        .cartridge_enable(~POWER_ON_FPGA),
+        .cartridge_enable(~POWER_ON_FPGA && !isolate_physical_cart),
         .version_detect(VERSION_DET),
         .cartridge_ready(cartridge_ready),
         .core_a(scan_complete ? core_cart_a : {1'b0,scan_address}),
-        .core_clk(scan_complete && core_cart_clk),
-        .core_cs(!scan_complete || core_cart_cs),
-        .core_rd(scan_complete ? core_cart_rd : !scan_ready || scan_read_n),
-        .core_wr(scan_complete ? core_cart_wr : !scan_ready || scan_write_n),
+        .core_clk(!isolate_physical_cart && scan_complete && core_cart_clk),
+        .core_cs(isolate_physical_cart || !scan_complete || core_cart_cs),
+        .core_rd(isolate_physical_cart || (scan_complete ? core_cart_rd : !scan_ready || scan_read_n)),
+        .core_wr(isolate_physical_cart || (scan_complete ? core_cart_wr : !scan_ready || scan_write_n)),
         .core_d_out(scan_complete ? core_cart_d_out : scan_write_data),
         .core_d_in(core_cart_d_in),
-        .core_data_dir_e(scan_complete ? core_cart_data_dir_e : !scan_ready || !scan_write_active),
+        .core_data_dir_e(isolate_physical_cart || (scan_complete ? core_cart_data_dir_e : !scan_ready || !scan_write_active)),
         .CART_A(CART_A),
         .CART_CLK(CART_CLK),
         .CART_CS(CART_CS),
@@ -632,8 +755,47 @@ module top #(
         .fclk(fClk),
         .xclk(xClk), 
         .reset_n(~memrst),//lock_o),
-        .POWER_GOOD(cartridge_ready && scan_complete), .snapshot_power_reset(!lock_o),
-        .snap_supported(scan_supported && snapshot_ram_ready_sync[1]), .snap_identity(snap_identity),
+        .POWER_GOOD(cartridge_ready && scan_complete && !isolate_physical_cart), .snapshot_power_reset(!lock_o),
+        .snap_supported(scan_supported && snapshot_ram_ready_sync[1] && !isolate_physical_cart), .snap_identity(snap_identity),
+        .snap_ram_ready(snapshot_ram_ready_sync[1]),
+        .virtual_attempt_reset_h(virtual_attempt_reset_h),
+        .virtual_quiesce_h(virtual_quiesce_h),
+        .virtual_quiesced_h(virtual_quiesced_h),
+        .virtual_core_reset_h(virtual_core_reset_h),
+        .physical_snapshot_busy_h(physical_snapshot_busy_h),
+        .virtual_enable(virtual_enable_h),
+        .virtual_mapper_select(virtual_mapper_select_h),
+        .virtual_mbc1m(virtual_mbc1m_h),
+        .virtual_mbc30(virtual_mbc30_h),
+        .virtual_cart_type(virtual_cart_type_h),
+        .virtual_has_ram(virtual_has_ram_h),
+        .virtual_ram_mask(virtual_ram_mask_h),
+        .virtual_rom_mask(virtual_rom_mask_h),
+        .virtual_rtc_restore_write(virtual_rtc_restore_write_h),
+        .virtual_rtc_restore_address(virtual_rtc_restore_address_h),
+        .virtual_rtc_restore_data(virtual_rtc_restore_data_h),
+        .virtual_rtc_state(virtual_rtc_state_h),
+        .virtual_initialized(virtual_initialized_h),
+        .virtual_save_dirty(virtual_save_dirty_h),
+        .virtual_snapshot_request_toggle(virtual_snapshot_request_toggle_g),
+        .virtual_snapshot_block(virtual_snapshot_block_g),
+        .virtual_snapshot_sequence(virtual_snapshot_sequence_g),
+        .virtual_xrequest(virtual_xrequest),
+        .virtual_xread(virtual_xread),
+        .virtual_xaddress(virtual_xaddress),
+        .virtual_xwritedata(virtual_xwritedata),
+        .virtual_xlength(virtual_xlength),
+        .virtual_xwrite_next(virtual_xwrite_next),
+        .virtual_xdone(virtual_xdone),
+        .virtual_xread_valid(virtual_xread_valid),
+        .virtual_xreaddata(virtual_xreaddata),
+        .virtual_xreset(!virtual_xclock_running[1]),
+        .virtual_rtc_time({virtual_rtc_timestamp_toggle_h, 32'd0}),
+        .virtual_snapshot_ready(virtual_block_ready),
+        .virtual_snapshot_ready_sequence(virtual_block_sequence),
+        .virtual_snapshot_qclk(QSPI_CLK),
+        .virtual_snapshot_qaddress(virtual_read_address),
+        .virtual_snapshot_qdata(virtual_read_data),
         .snap_request(snap_request), .snap_index(snap_index), .snap_read(snap_read),
         .snap_out(snap_out), .snap_in(snap_in), .snap_ack(snap_ack),
         .snap_cmd_toggle(snap_cmd_toggle), .snap_cmd(snap_cmd), .snap_cmd_data(snap_cmd_data),
@@ -693,11 +855,11 @@ module top #(
         .right(game_right),
         // video
         .LCD_INIT_DONE(LCD_INIT_DONE),
-        .gb_lcd_clkena(gb_lcd_clkena),
-        .gb_lcd_mode(gb_lcd_mode),
-        .gb_lcd_on(gb_lcd_on),
-        .gb_lcd_vsync(gb_lcd_vsync),
-        .gb_lcd_data(gb_lcd_data),   
+        .gb_lcd_clkena(core_gb_lcd_clkena),
+        .gb_lcd_mode(core_gb_lcd_mode),
+        .gb_lcd_on(core_gb_lcd_on),
+        .gb_lcd_vsync(core_gb_lcd_vsync),
+        .gb_lcd_data(core_gb_lcd_data),   
 
         .latched_cart_rst_n (latched_cart_rst_n)   
     );
@@ -778,7 +940,6 @@ module top #(
     end
 
     wire clk24;
-    wire [7:0] debugs;
 
     reg [23:0] usbinitcnt;
     reg usbrst = 1'd1;
@@ -799,12 +960,11 @@ module top #(
             else
                 usbrst <= 1'd0;
 
-    usbuvcuart_top #(.DEFAULT_SCALE_2X(UVC_DEFAULT_SCALE_2X)) u_usb_top(
+    usbuvcuart_top u_usb_top(
         .CLK_24MHz(CLK_24MHz),
         .ERST(usbrst | POWER_ON_FPGA),   // hold in reset while switch in off position
         .pClk(PHY_CLKOUT),
         .usblocked(usblocked),
-        .hClk(gClk),
 
         .UART_TXD(UART_RXD), // output
         .UART_RXD(UART_TXD), // input
@@ -812,16 +972,7 @@ module top #(
         .E_UART_DTR(UART_DTR), // used for ESP32_EN
         .E_UART_RTS(UART_RTS), // used for ESP32_IO0 (bootloader select)
 
-        .left(left),
-        .right(right),
 
-        .standby(standby),
-        .video_clk(hClk),
-        .video_valid(capture_valid),
-        .video_frame_start(capture_frame_start),
-        .video_line_end(capture_line_end),
-        .video_pixel(standby_sync[1] ? 18'd0 : capture_pixel),
-        .debugs(debugs),
         .playerNum({4'd0, system_control[7:4]}),
         .usb_dxp_io(usb_dxp_io),
         .usb_dxn_io(usb_dxn_io),
@@ -854,7 +1005,7 @@ module top #(
 
 //////////////////////////////////////////////// 
 // The long-press power gesture also works before the MCU initializes its OSD.
-    wire menu_ready = qMenuInit && CART_DET_sr[6:3] == 4'b1111;
+    wire menu_ready = qMenuInit;
 
 // --------------------------------------------------------------
 // Enable the USB charger when the Chromatic is powered with LiPo,
@@ -867,6 +1018,16 @@ module top #(
 
 
     system_monitor u_system_monitor(
+        .cart_request_valid(cart_request_valid),
+        .cart_request_ready(cart_request_ready),
+        .cart_request(cart_request),
+        .virtual_response_valid(virtual_response_valid),
+        .virtual_response_operation(virtual_response_operation),
+        .virtual_response_tag(virtual_response_tag),
+        .virtual_response_status(virtual_response_status),
+        .virtual_response_count(virtual_response_count),
+        .virtual_response_data(virtual_response_data),
+        .cart_response_ready(cart_response_ready),
         .snap_cmd_toggle(snap_cmd_toggle), .snap_cmd(snap_cmd), .snap_cmd_data(snap_cmd_data),
         .snap_reply_toggle(snap_reply_toggle), .snap_reply(snap_reply),
         .appear_off (appear_off),
@@ -884,7 +1045,7 @@ module top #(
         .BTN_START(BTN_START_filtered),
         .menuDisabled(menuDisabled),
         .LCD_BACKLIGHT_INIT(LCD_BACKLIGHT_INIT),
-        .LCD_INIT_DONE(LCD_INIT_DONE & ~boot_rom_enabled),
+        .LCD_INIT_DONE(LCD_INIT_DONE && (!boot_rom_enabled || maintenance_video_selected)),
         .LCD_PWM(LCD_PWM),
         .hAdcReq_ext(hAdcReq_ext),
         .hAdcValue_r1(hAdcValue_r1),

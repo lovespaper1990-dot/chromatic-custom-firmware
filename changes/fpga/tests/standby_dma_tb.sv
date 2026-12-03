@@ -10,7 +10,7 @@ wire ext_oam = oam_rd && (!oa[15] || oa[15:13]==3'b101);
 wire ext_hdma = hdma_rd && (!hs[15] || hs[15:13]==3'b101);
 speedcontrol speed(.clk_sys(clk),.pause(pause),.standby_req(pause),.cart_frozen(hold),
   .speedup(1'b0),.cart_act(ext_oam || ext_hdma),.DMA_on(1'b0),.ce(ce),.ce_2x(ce2));
-video lcd(.clk(clk),.ce(ce),.ce_cpu(ce2),.reset(reset),.isGBC(1'b1),.isGBC_mode(1'b1),
+video lcd(.dma_wait(1'b0), .clk(clk),.ce(ce),.ce_cpu(ce2),.reset(reset),.isGBC(1'b1),.isGBC_mode(1'b1),
   .megaduck(1'b0),.boot_rom_en(1'b0),.customPaletteEna(1'b0),.paletteBGIn(64'd0),
   .paletteOBJ0In(64'd0),.paletteOBJ1In(64'd0),.gbc_color_temp(3'd0),
   .cpu_sel_oam(1'b0),.cpu_sel_reg(wo),.cpu_wr(wo),.cpu_addr(waddr),.cpu_di(wdata),

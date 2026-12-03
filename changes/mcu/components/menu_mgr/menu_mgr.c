@@ -9,13 +9,29 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 LV_IMG_DECLARE(menu_palette_gbc);
+LV_IMG_DECLARE(menu_palette);
+LV_IMG_DECLARE(menu_status);
+LV_IMG_DECLARE(menu_system);
+
+enum {
+    kMenuArtWidth = 143,
+    kHeaderHeight = 16,
+    kFirstTabX = 9,
+    kTabWidth = 18,
+    kOriginalTabCount = 5,
+    kTabArtHeight = 13,
+};
 
 typedef struct MenuMgrCtx
 {
     TabID_t eCurTab;
     lv_obj_t *localizedTitle;  // Child of the active tab image.
+    lv_obj_t *pHeader;
+    const lv_img_dsc_t *pBackground;
+    lv_img_dsc_t BodyImage;
     MenuTab_t* pMenus[kNumTabIDs];
 } MenuMgrCtx_t;
 
@@ -25,6 +41,17 @@ const lv_point_t _MenuOrigin_px = {
 };
 
 static MenuMgrCtx_t _Ctx;
+static lv_color_t HeaderPixels[kHeaderHeight][kMenuArtWidth];
+static const lv_img_dsc_t HeaderImage = {
+    .header = {
+        .cf = LV_IMG_CF_TRUE_COLOR_CHROMA_KEYED,
+        .w = kMenuArtWidth,
+        .h = kHeaderHeight,
+    },
+    .data_size = sizeof(HeaderPixels),
+    .data = (const uint8_t *)HeaderPixels,
+};
+
 static const char* TAG = "MenuMgr";
 static OSD_Result_t MenuMgr_OnButton(const Button_t Button, const ButtonState_t State, void *arg);
 static OSD_Result_t MenuMgr_Draw(void* arg);
@@ -77,6 +104,83 @@ OSD_Result_t MenuMgr_AddTab(TabID_t eID, MenuTab_t *const pTab)
     return kOSD_Result_Ok;
 }
 
+static void DrawMenuHeader(const lv_img_dsc_t *art, TabID_t id)
+{
+    static const uint8_t TabSlot[kNumTabIDs] = {
+        [kTabID_Status] = 0,
+        [kTabID_SDGames] = 1,
+        [kTabID_Display] = 2,
+        [kTabID_Controls] = 3,
+        [kTabID_Palette] = 4,
+        [kTabID_ColorTemp] = 4,
+        [kTabID_System] = 5,
+    };
+    static const char SdCardIcon[][10] = {
+        "   ##### ",
+        "  #    # ",
+        " # # # # ",
+        " # # # # ",
+        " #     # ",
+        " #     # ",
+        " #     # ",
+        " #     # ",
+        " ####### ",
+    };
+    const int sdX = kFirstTabX + kTabWidth;
+    const int oldSystemX = kFirstTabX + (kOriginalTabCount - 1) * kTabWidth;
+    const int rightEdge = oldSystemX + 2 * kTabWidth;
+    const size_t stride = sizeof(HeaderPixels[0]);
+    const bool sdActive = id == kTabID_SDGames;
+    const lv_color_t black = lv_color_black();
+
+    memcpy(HeaderPixels, art->data, sizeof(HeaderPixels));
+    const lv_color_t accent = HeaderPixels[15][6];
+    lv_color_t inactiveEdge;
+    memcpy(&inactiveEdge, menu_system.data + stride + (kFirstTabX + 5) * sizeof(inactiveEdge),
+           sizeof(inactiveEdge));
+
+    // Keep the original icons and arrows. Insert the SD card between Home and Display.
+    for (int y = 0; y < kTabArtHeight; ++y)
+    {
+        lv_color_t *row = HeaderPixels[y];
+        memmove(&row[sdX + kTabWidth], &row[sdX],
+                (kOriginalTabCount - 1) * kTabWidth * sizeof(*row));
+        memcpy(&row[sdX], menu_system.data + y * stride + kFirstTabX * sizeof(*row),
+               kTabWidth * sizeof(*row));
+
+        if (sdActive)
+        {
+            memcpy(&row[oldSystemX + kTabWidth],
+                   menu_status.data + y * stride + oldSystemX * sizeof(*row),
+                   kTabWidth * sizeof(*row));
+            for (int x = sdX; x < sdX + kTabWidth; ++x)
+            {
+                if (row[x].full == inactiveEdge.full)
+                    row[x] = accent;
+            }
+        }
+    }
+
+    const lv_color_t icon = sdActive ? lv_color_white() : lv_color_hex(0xb6b6b6);
+    for (int y = 0; y < 9; ++y)
+    {
+        for (int x = 0; x < 9; ++x)
+            HeaderPixels[y + 4][sdX + 4 + x] = SdCardIcon[y][x] == '#' ? icon : black;
+    }
+
+    // The active outline joins the panel below. The palette and color-temperature
+    // pages are mutually exclusive and share the same position.
+    const int selectedX = kFirstTabX + TabSlot[id] * kTabWidth;
+    for (int x = kFirstTabX; x < rightEdge; ++x)
+    {
+        const bool edge = x == selectedX + 1 || x == selectedX + 15;
+        HeaderPixels[13][x] = edge ? accent : black;
+        HeaderPixels[14][x] = edge ? accent : black;
+        const bool inside = x > selectedX + 1 && x < selectedX + 15;
+        HeaderPixels[15][x] = inside ? black : accent;
+    }
+}
+
 static OSD_Result_t MenuMgr_Draw(void* arg)
 {
     if (arg == NULL)
@@ -99,29 +203,52 @@ static OSD_Result_t MenuMgr_Draw(void* arg)
         return kOSD_Result_Err_NullDataPtr;
     }
 
-    if (pTab->pImgObj == NULL)
-    {
-        pTab->pImgObj = lv_img_create(pScreen);
-        lv_obj_align(pTab->pImgObj , LV_ALIGN_TOP_LEFT, _MenuOrigin_px.x, _MenuOrigin_px.y);
-    }
-
     const bool chinese = OSD_IsChinese();
     // The stock GB palette image includes an English palette grid. The GBC
     // variant has the same frame and an empty body for a localized grid.
     const lv_img_dsc_t *background = (chinese && eID == kTabID_Palette)
         ? &menu_palette_gbc : pTab->pImageDesc;
-    lv_img_set_src(pTab->pImgObj, background);
+    if (pTab->pImgObj == NULL)
+    {
+        _Ctx.pHeader = lv_img_create(pScreen);
+        lv_obj_align(_Ctx.pHeader, LV_ALIGN_TOP_LEFT, _MenuOrigin_px.x, _MenuOrigin_px.y);
+        pTab->pImgObj = lv_img_create(pScreen);
+        lv_obj_align(pTab->pImgObj, LV_ALIGN_TOP_LEFT,
+                     _MenuOrigin_px.x, _MenuOrigin_px.y + kHeaderHeight);
+    }
+    if (_Ctx.pBackground != background)
+    {
+        lv_img_cache_invalidate_src(&HeaderImage);
+        // The GBC palette body has alpha pixels, but its header matches the
+        // regular palette art. Only the body needs the alpha format.
+        const lv_img_dsc_t *headerArt = background == &menu_palette_gbc
+            ? &menu_palette : background;
+        DrawMenuHeader(headerArt, eID);
+        lv_img_set_src(_Ctx.pHeader, &HeaderImage);
 
-    if (chinese && !_Ctx.localizedTitle) {
+        const size_t bodyOffset = (size_t)background->header.w * kHeaderHeight
+            * lv_img_cf_get_px_size(background->header.cf) / 8;
+        lv_img_cache_invalidate_src(&_Ctx.BodyImage);
+        _Ctx.BodyImage = *background;
+        _Ctx.BodyImage.header.h -= kHeaderHeight;
+        _Ctx.BodyImage.data += bodyOffset;
+        _Ctx.BodyImage.data_size -= bodyOffset;
+        lv_img_set_src(pTab->pImgObj, &_Ctx.BodyImage);
+        _Ctx.pBackground = background;
+    }
+
+    const bool useTitle = chinese || eID == kTabID_SDGames;
+    if (useTitle && !_Ctx.localizedTitle) {
         static const char *const titles[kNumTabIDs] = {
             [kTabID_Status] = "HOME", [kTabID_Display] = "DISPLAY",
             [kTabID_Controls] = "CONTROLS", [kTabID_Palette] = "PALETTE",
             [kTabID_ColorTemp] = "COLOR TEMP", [kTabID_System] = "SYSTEM",
+            [kTabID_SDGames] = "SD GAMES",
         };
         // Titles in the stock 143x106 menu art occupy the solid part of the banner.
         lv_obj_t *title = lv_label_create(pTab->pImgObj);
         lv_obj_add_style(title, OSD_GetStyleTextBlack(), 0);
-        lv_obj_set_pos(title, 11, 20);
+        lv_obj_set_pos(title, 11, 20 - kHeaderHeight);
         lv_obj_set_size(title, 91, 12);
         lv_obj_set_style_pad_top(title, 1, 0);
         lv_obj_set_style_bg_color(title, eID == kTabID_Display
@@ -129,7 +256,7 @@ static OSD_Result_t MenuMgr_Draw(void* arg)
         lv_obj_set_style_bg_opa(title, LV_OPA_COVER, 0);
         lv_label_set_text_static(title, OSD_Text(titles[eID]));
         _Ctx.localizedTitle = title;
-    } else if (!chinese && _Ctx.localizedTitle) {
+    } else if (!useTitle && _Ctx.localizedTitle) {
         lv_obj_del(_Ctx.localizedTitle);
         _Ctx.localizedTitle = NULL;
     }
@@ -290,7 +417,10 @@ static OSD_Result_t MenuMgr_OnTransition(void *arg)
     if (pTab->pImgObj != NULL)
     {
         lv_obj_del(pTab->pImgObj);
+        lv_obj_del(_Ctx.pHeader);
         pTab->pImgObj = NULL;
+        _Ctx.pHeader = NULL;
+        _Ctx.pBackground = NULL;
         _Ctx.localizedTitle = NULL;
     }
 

@@ -1,6 +1,6 @@
-// Interpose physical cartridge RAM on the core's 64-bit state stream. The
-// Game Boy state engine stays paused until each byte transfer and the final
-// mapper restoration have finished. No SRAM write occurs during capture.
+// Interpose cartridge RAM on the core's 64-bit state stream. The Game Boy
+// state engine stays paused through each byte transfer. Virtual RAM uses
+// the existing cache and applies its staged mapper state at core load done.
 module snapshot_mbc5 (
     input clk, input reset, input enabled, input mbc1, input [7:0] ram_code,
     input active, input abort, input restart_core,
@@ -14,12 +14,16 @@ module snapshot_mbc5 (
     input [7:0] cart_in,
     output reg take_bus = 0,
     output [15:0] cart_addr, output [7:0] cart_out,
-    output cart_read_n, output cart_write_n, output cart_cs_n, output cart_input_dir
+    output cart_read_n, output cart_write_n, output cart_cs_n, output cart_input_dir,
+    input virtual_ram,
+    output virtual_access, output virtual_write,
+    output [14:0] virtual_address, output [7:0] virtual_out,
+    input [7:0] virtual_in, input virtual_ready
 );
     localparam IDLE=0, MEM_WAIT=1, ENABLE_RAM=2, ENABLE_WAIT=3,
                SELECT_BANK=4, BANK_WAIT=5, BYTE_START=6, BYTE_WAIT=7,
                RESTORE_START=8, RESTORE_WAIT=9, ABORT_WAIT=10,
-               RAM_MODE=11, RAM_MODE_WAIT=12;
+               RAM_MODE=11, RAM_MODE_WAIT=12, VIRTUAL_START=13, VIRTUAL_WAIT=14;
     localparam COMMIT=0, FINISH_LOAD=1, RECOVER=2;
     reg [3:0] state = IDLE;
     reg [1:0] finish_mode = COMMIT, restore_step = 0;
@@ -36,6 +40,10 @@ module snapshot_mbc5 (
     wire [13:0] ram_word = word_index - 14'd6245;
     wire [12:0] byte_offset = {ram_word[9:0], lane};
     wire [3:0] ram_bank = {2'b00, ram_word[11:10]};
+    assign virtual_access = state == VIRTUAL_START || state == VIRTUAL_WAIT;
+    assign virtual_write = state == VIRTUAL_START && mem_read;
+    assign virtual_address = {ram_word[11:0], lane};
+    assign virtual_out = word_data[lane*8 +: 8];
     wire [15:0] current_mapper;
     reg bus_start = 0, bus_write;
     reg [15:0] bus_addr;
@@ -116,6 +124,8 @@ module snapshot_mbc5 (
                 end else if (enabled && !core_read && has_ram && core_addr[14:1] >= 6245) begin
                     take_bus <= 1;
                     state <= ENABLE_RAM;
+                end else if (virtual_ram && !core_read && core_addr[14:1] >= 6245) begin
+                    state <= VIRTUAL_START;
                 end else begin
                     mem_req <= 1;
                     state <= MEM_WAIT;
@@ -129,6 +139,9 @@ module snapshot_mbc5 (
                     take_bus <= 1;
                     lane <= 0;
                     state <= ENABLE_RAM;
+                end else if (virtual_ram && mem_read && word_index >= 6245) begin
+                    lane <= 0;
+                    state <= VIRTUAL_START;
                 end else if (enabled && mem_read && word_index == last_word) begin
                     take_bus <= 1;
                     restore_mapper <= loaded_mapper;
@@ -188,6 +201,23 @@ module snapshot_mbc5 (
                     restore_step <= 0;
                     finish_mode <= FINISH_LOAD;
                     state <= RESTORE_START;
+                end else begin
+                    core_done <= 1;
+                    state <= IDLE;
+                end
+            end
+            // Pulse the write request only once; the cache replays it after a
+            // line fill, and ready goes high once that byte is complete.
+            VIRTUAL_START: state <= VIRTUAL_WAIT;
+            VIRTUAL_WAIT: if (virtual_ready) begin
+                if (!mem_read) word_data[lane*8 +: 8] <= virtual_in;
+                if (lane != 7) begin
+                    lane <= lane + 1'b1;
+                    state <= VIRTUAL_START;
+                end else if (!mem_read) begin
+                    mem_out <= {virtual_in, word_data[55:0]};
+                    mem_req <= 1;
+                    state <= MEM_WAIT;
                 end else begin
                     core_done <= 1;
                     state <= IDLE;

@@ -1,4 +1,4 @@
-Menu subset derived from Fusion Pixel 8px monospaced zh_hans, release 2026.11.10.
+Menu and ROM title subset derived from Fusion Pixel 8px monospaced zh_hans, release 2026.11.10.
 Source: https://github.com/TakWolf/fusion-pixel-font/releases/tag/2026.11.10
 
 Fusion Pixel Font

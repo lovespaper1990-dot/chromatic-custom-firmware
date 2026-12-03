@@ -1,4 +1,5 @@
 #include "snapshot.h"
+#include "cart_link.h"
 #include "fpga_rx.h"
 
 #include "battery.h"
@@ -15,7 +16,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "fw.h"
-#include "headphone_volume.h"
 #include "gbc_color_temp.h"
 #include "osd.h"
 #include "pwrmgr.h"
@@ -301,6 +301,11 @@ static void ProcessMessage(const RxMsg_t *const pMsg)
         Snapshot_OnReply(pMsg->Payload);
         return;
     }
+    if (pMsg->Addr == 0x0a && pMsg->Header == kSysMgmtConsts_HeaderV2Marker)
+    {
+        CartLink_OnResponse(pMsg->Payload, pMsg->Len);
+        return;
+    }
     switch(pMsg->Addr)
     {
         case kRxCmd_VoltageAA:
@@ -356,7 +361,6 @@ static void ProcessMessage(const RxMsg_t *const pMsg)
             break;
         case kRxCmd_AudioBrightness:
         {
-            HeadphoneVolume_SetWheel(rxdata & 0x7F);
             const uint8_t lcd_brightness = rxdata >> 8;
 
             // Ignore this when the OSD is active since the MCU always has the latest brightness value

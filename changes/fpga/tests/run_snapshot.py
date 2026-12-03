@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from xml.etree.ElementTree import parse
 
@@ -29,18 +30,13 @@ def run(command, directory, quiet=False):
 
 
 with tempfile.TemporaryDirectory() as temp:
-    # Other modules in the vendor USB top use syntax Icarus cannot parse.
-    # Compile the endpoint and its dependencies directly from that source.
     usb_source = (rtl / "USB/USBUVCUART/usbuvcuart_top.v").read_text()
-    usb_audio = Path(temp) / "usb_audio.v"
-    with usb_audio.open("w") as extracted:
-        for unit in ("usbuac_ep", "audioclk_gen", "sync_audio", "sample_get_p", "delay"):
-            module = re.search(r"^module " + unit + r"\b.*?^endmodule\b", usb_source, re.M | re.S)
-            if not module:
-                raise SystemExit(f"USB audio module missing: {unit}")
-            print(module.group(), file=extracted)
+    run([sys.executable, tests / "usb_cdc_descriptors_test.py"], temp)
     for name, sources in [
-        ("usb_audio_endpoint_tb", [usb_audio]),
+        ("usb_cdc_tx_fifo_tb", [rtl / "USB/USBUVCUART/sync_fifo/sync_tx_pkt_fifo.v"]),
+        ("virtual_cart_cache_tb", [rtl / "EMU/virtual_cart_cache.sv"]),
+        ("virtual_cart_qspi_tb", [rtl / "BSP/qspi_slave.v", rtl / "BSP/mm_burst_write.v",
+                                  tests / "snapshot_bulk_tb.sv"]),
         ("snapshot_mbc5_bus_tb", [rtl / "EMU/snapshot_mbc5_bus.v", rtl / "EMU/snapshot_mbc5_mapper.v"]),
         ("snapshot_mbc5_tb", [rtl / "EMU" / filename for filename in
                               ("snapshot_mbc5.v", "snapshot_mbc5_bus.v", "snapshot_mbc5_mapper.v")]),
@@ -48,10 +44,11 @@ with tempfile.TemporaryDirectory() as temp:
         ("snapshot_ram_tb", [rtl / "EMU/CORE/dpramV.v"]),
         ("snapshot_tb", [rtl / "EMU/snapshot_cart.v", rtl / "EMU/snapshot_control.v",
                         rtl / "BSP/snapshot_psram.v"]),
-        ("headphone_audio_tb", [rtl / "BSP/qspi_slave.v"]),
         ("snapshot_uart_tb", [rtl / "BSP" / filename for filename in
                              ("system_monitor.sv", "system_monitor_arbiter.sv",
-                              "uart_packet_wrapper_rx.sv", "uart_packet_wrapper_tx.sv")]),
+                              "uart_packet_wrapper_rx.sv", "uart_packet_wrapper_tx.sv",
+                              "virtual_cart_link.sv", "virtual_cart_session_cdc.sv",
+                              "virtual_cart_rtc_cdc.sv")]),
     ]:
         variants = (0, 2, 3) if name == "snapshot_tb" else (0,)
         for ram_code in variants:
@@ -60,10 +57,25 @@ with tempfile.TemporaryDirectory() as temp:
             run(vvp + ["model"], temp)
     bulk_sources = [rtl / "EMU/snapshot_control.v", rtl / "BSP/snapshot_block_transfer.v",
                     rtl / "BSP/snapshot_spi_buffer.v", rtl / "BSP/qspi_slave.v"]
-    for code in (0, 2, 3):
-        run(ivl + [f"-Psnapshot_bulk_tb.RAM_CODE={code}", "-s", "snapshot_bulk_tb",
+    # A stale physical probe must not affect SD geometry or identity.
+    for code, virtual in ((0, 0), (2, 0), (3, 0), (3, 1), (0, 2), (2, 2), (0, 3), (3, 3)):
+        run(ivl + [f"-Psnapshot_bulk_tb.RAM_CODE={code}", f"-Psnapshot_bulk_tb.VIRTUAL={virtual}", "-s", "snapshot_bulk_tb",
                    "-o", "bulk", tests / "snapshot_bulk_tb.sv", *bulk_sources], temp, True)
         run(vvp + ["bulk"], temp)
+    virtual_sources = [
+        rtl / "EMU" / filename for filename in (
+            "virtual_cart_runtime.sv", "virtual_cart_mapper.sv", "virtual_cart_cache.sv",
+            "snapshot_mbc5.v", "snapshot_mbc5_mapper.v", "snapshot_mbc5_bus.v",
+            "virtual_mappers/mbc3.v", "virtual_mappers/mbc5.v", "virtual_mappers/huc1.v",
+        )
+    ]
+    for filename in ("mbc1.v", "mbc2.v"):
+        virtual_sources.append(project / "src/Gameboy_MiSTer/rtl/mappers" / filename)
+    for mbc1 in (0, 1):
+        run(ivl + [f"-Pvirtual_snapshot_mapper_tb.MBC1={mbc1}",
+                   "-s", "virtual_snapshot_mapper_tb", "-o", "virtual_mapper",
+                   tests / "virtual_snapshot_mapper_tb.sv", *virtual_sources], temp, True)
+        run(vvp + ["virtual_mapper"], temp)
     # snapshot_bulk_tb.sv also supplies the portable dual-port memory model.
     run(ivl + ["-s", "osd_snapshot_isolation_tb", "-o", "osd_rows",
                tests / "osd_snapshot_isolation_tb.sv", tests / "snapshot_bulk_tb.sv",
@@ -159,19 +171,20 @@ with tempfile.TemporaryDirectory() as temp:
     # Joint save/load with the real state sequencer, physical MBC5 RAM bridge,
     # mailbox and independently clocked variable-latency backing memory. The
     # manager variants also exercise edge buffering and the board slot base.
-    for mbc1 in (0, 1):
-        for use_manager in (0, 1):
-            for ram_code in (2, 3):
-                run(ivl + [f"-Psnapshot_mbc5_system_tb.RAM_CODE={ram_code}",
-                           f"-Psnapshot_mbc5_system_tb.USE_MANAGER={use_manager}",
-                           f"-Psnapshot_mbc5_system_tb.MBC1={mbc1}",
-                           "-s", "snapshot_mbc5_system_tb", "-o", "mbc5_system",
-                           tests / "snapshot_mbc5_system_tb.sv",
-                           Path(temp) / "gb_savestates.v", Path(temp) / "speedcontrol.v", manager,
-                           *[rtl / "EMU" / filename for filename in
-                             ("snapshot_mbc5.v", "snapshot_mbc5_bus.v", "snapshot_mbc5_mapper.v",
-                              "snapshot_control.v")]], temp, True)
-                run(vvp + ["mbc5_system"], temp)
+    physical_cases = [(mbc1, manager_mode, ram_code, 0)
+                      for mbc1 in (0, 1) for manager_mode in (0, 1) for ram_code in (2, 3)]
+    for mbc1, use_manager, ram_code, virtual in [*physical_cases, (0, 1, 0, 1)]:
+        run(ivl + [f"-Psnapshot_mbc5_system_tb.RAM_CODE={ram_code}",
+                   f"-Psnapshot_mbc5_system_tb.USE_MANAGER={use_manager}",
+                   f"-Psnapshot_mbc5_system_tb.MBC1={mbc1}",
+                   f"-Psnapshot_mbc5_system_tb.VIRTUAL={virtual}",
+                   "-s", "snapshot_mbc5_system_tb", "-o", "mbc5_system",
+                   tests / "snapshot_mbc5_system_tb.sv",
+                   Path(temp) / "gb_savestates.v", Path(temp) / "speedcontrol.v", manager,
+                   *[rtl / "EMU" / filename for filename in
+                     ("snapshot_mbc5.v", "snapshot_mbc5_bus.v", "snapshot_mbc5_mapper.v",
+                      "snapshot_control.v")]], temp, True)
+        run(vvp + ["mbc5_system"], temp)
     # The USB top contains vendor syntax outside the Icarus subset. Retain
     # its actual pin declaration to check the board's standby wiring.
     usb_ports = re.search(r"^module usbuvcuart_top\b.*?^\);", usb_source, re.M | re.S)
@@ -180,6 +193,9 @@ with tempfile.TemporaryDirectory() as temp:
     run(ivl + ["-i", "-s", "standby_tb", "-o", "standby", tests / "standby_tb.sv",
                project / "src/top.v", usb_stub, Path(temp) / "speedcontrol.v",
                rtl / "EMU/emu_system_top.v", rtl / "EMU/cart.v",
+               *[rtl / "BSP" / filename for filename in
+                 ("virtual_cart_link.sv", "virtual_cart_session_cdc.sv", "virtual_cart_rtc_cdc.sv",
+                  "maintenance_video_mux.sv", "maintenance_video_source.sv")],
                rtl / "EMU/snapshot_mbc5.v", rtl / "EMU/snapshot_mbc5_bus.v",
                rtl / "EMU/snapshot_mbc5_mapper.v",
                rtl / "BSP/system_monitor.sv", rtl / "BSP/button_debounce.v",
@@ -197,6 +213,15 @@ with tempfile.TemporaryDirectory() as temp:
     # Check all ten-bit register addresses against the previous masked-OR
     # read path before exercising the complete palette capture/restore flow.
     video_sources = [rtl / "EMU/CORE" / name for name in ("video.v", "sprites.v", "dpramV.v")]
+    run(ivl + ["-i", "-s", "virtual_cart_dma_tb", "-o", "virtual_dma",
+               tests / "virtual_cart_dma_tb.sv", tests / "snapshot_palette_tb.sv",
+               project / "src/Gameboy_MiSTer/rtl/hdma.v", rtl / "EMU/CORE/gb.v",
+               *video_sources], temp, True)
+    run(vvp + ["virtual_dma"], temp)
+    run(ivl + ["-i", "-s", "oam_cpu_read_tb", "-o", "oam_cpu_read",
+               tests / "oam_cpu_read_tb.sv", tests / "snapshot_palette_tb.sv",
+               rtl / "EMU/CORE/gb.v", *video_sources], temp, True)
+    run(vvp + ["oam_cpu_read"], temp)
     run(ivl + ["-s", "snapshot_palette_readback_tb", "-o", "palette_readback",
                tests / "snapshot_palette_readback_tb.sv", *video_sources], temp, True)
     run(vvp + ["palette_readback"], temp)
@@ -245,6 +270,10 @@ with tempfile.TemporaryDirectory() as temp:
     with translated_cpu.open("w") as netlist:
         subprocess.run([ghdl, "--synth", "--std=08", "-fsynopsys", "--out=verilog", "gbse"],
                        cwd=vhdl_work, stdout=netlist, check=True)
+    run(ivl + ["-i", "-s", "virtual_cart_quiesce_tb", "-o", "virtual_quiesce",
+               tests / "virtual_cart_quiesce_tb.sv", tests / "snapshot_palette_tb.sv",
+               translated_cpu, rtl / "EMU/CORE/gb.v"], temp, True)
+    run(vvp + ["virtual_quiesce"], temp)
     for auto_capture in (0, 1):
         run(ivl + [f"-Psnapshot_cart_cpu_tb.AUTO_CAPTURE={auto_capture}",
                    "-s", "snapshot_cart_cpu_tb", "-o", "cart_cpu",

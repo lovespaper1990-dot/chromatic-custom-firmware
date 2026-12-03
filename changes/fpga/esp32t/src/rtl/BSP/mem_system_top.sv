@@ -11,16 +11,22 @@ module mem_system_top #(parameter ISSIMU=0)
     input               reset,
     
     input               QSPI_CLK,
-    input               QSPI_MOSI,
+    inout               QSPI_MOSI,
     inout               QSPI_MISO,
     input               QSPI_CS,
-    input               QSPI_WP,
-    input               QSPI_HD,
-    input    [15:0]     LEFT,
-    input    [15:0]     RIGHT,
-    input               AUD_MCLK,
-    input               AUDIO_ENABLE,
-    input      [6:0]    WHEEL,
+    inout               QSPI_WP,
+    inout               QSPI_HD,
+    input               virtual_upload_permitted,
+    input               virtual_block_ready,
+    input        [15:0] virtual_block_sequence,
+    output        [9:0] virtual_read_address,
+    input         [7:0] virtual_read_data,
+    input               virtual_xrequest, virtual_xread,
+    input        [22:0] virtual_xaddress,
+    input        [15:0] virtual_xwritedata,
+    input        [10:0] virtual_xlength,
+    output              virtual_xwrite_next, virtual_xdone, virtual_xread_valid,
+    output       [15:0] virtual_xreaddata,
 
     output              PS_CE_N,
     output              PS_CLK,
@@ -70,10 +76,23 @@ module mem_system_top #(parameter ISSIMU=0)
     tRAMOut_done        RAMOut_done; 
     tRAMOut_dout_valid  RAMOut_dout_valid; 
    
+    wire [15:0] RAM_dout;
     wire BIST_req_read;
     wire BIST_req_write;
-    assign RAMIn_request[RAMPORT_BIST] = BIST_req_read | BIST_req_write;
-    assign RAMIn_RnW[RAMPORT_BIST]     = BIST_req_read;
+    wire [22:0] BIST_addr;
+    wire [15:0] BIST_din;
+    wire [10:0] BIST_length;
+    wire virtual_port_ready = BIST_finished && !BIST_failed;
+    assign RAMIn_request[RAMPORT_BIST] = BIST_finished
+        ? virtual_port_ready && virtual_xrequest : BIST_req_read | BIST_req_write;
+    assign RAMIn_RnW[RAMPORT_BIST] = BIST_finished ? virtual_xread : BIST_req_read;
+    assign RAMIn_addr[RAMPORT_BIST] = BIST_finished ? virtual_xaddress : BIST_addr;
+    assign RAMIn_din[RAMPORT_BIST] = BIST_finished ? virtual_xwritedata : BIST_din;
+    assign RAMIn_burst_length[RAMPORT_BIST] = BIST_finished ? virtual_xlength : BIST_length;
+    assign virtual_xwrite_next = virtual_port_ready && RAMOut_writeNext[RAMPORT_BIST];
+    assign virtual_xdone = virtual_port_ready && RAMOut_done[RAMPORT_BIST];
+    assign virtual_xread_valid = virtual_port_ready && RAMOut_dout_valid[RAMPORT_BIST];
+    assign virtual_xreaddata = RAM_dout;
     
     assign RAMIn_RnW[RAMPORT_QSPI]          = 1'b0;
     assign RAMIn_burst_length[RAMPORT_QSPI] = 11'd1024;
@@ -90,7 +109,6 @@ module mem_system_top #(parameter ISSIMU=0)
     assign RAMIn_burst_length[RAMPORT_FBWR] = 11'd320;
 
     wire RAM_ready;
-    wire [15:0] RAM_dout;
     localparam RAMPORT_SNAPSHOT = 5;
     assign RAMIn_burst_length[RAMPORT_SNAPSHOT] = 11'd8;
     snapshot_psram u_snapshot_psram (
@@ -143,9 +161,9 @@ module mem_system_top #(parameter ISSIMU=0)
                                     
        .ram_req_read         (BIST_req_read),
        .ram_req_write        (BIST_req_write),
-       .ram_addr             (RAMIn_addr[RAMPORT_BIST]),    
-       .ram_din              (RAMIn_din[RAMPORT_BIST]),
-       .burst_length         (RAMIn_burst_length[RAMPORT_BIST]),
+       .ram_addr             (BIST_addr),    
+       .ram_din              (BIST_din),
+       .burst_length         (BIST_length),
        .ram_ready            (RAM_ready),
        .ram_writeNext        (RAMOut_writeNext[RAMPORT_BIST]),
        .ram_done             (RAMOut_done[RAMPORT_BIST]),
@@ -156,7 +174,9 @@ module mem_system_top #(parameter ISSIMU=0)
     wire [15:0] qData;
     wire [31:0] qAddress;
     wire qDataValid;
-    wire qOsdWrite;
+    wire qMemoryWrite;
+    wire upload_busy;
+    wire [7:0] upload_completed;
 
     QSPI_Slave u_QSPI_Slave(
         .QSPI_CLK(QSPI_CLK),
@@ -165,17 +185,16 @@ module mem_system_top #(parameter ISSIMU=0)
         .QSPI_MISO(QSPI_MISO),
         .QSPI_WP(QSPI_WP),
         .QSPI_HD(QSPI_HD),
-        .LEFT(LEFT),
-        .RIGHT(RIGHT),
-        .AUD_MCLK(AUD_MCLK),
-        .AUDIO_ENABLE(AUDIO_ENABLE),
-        .WHEEL(WHEEL),
         
         .qMenuInit(qMenuInit),
         .qDataValid(qDataValid),
         .qData(qData),
         .qAddress(qAddress),
-        .qOsdWrite(qOsdWrite),
+        .qMemoryWrite(qMemoryWrite),
+        .upload_permitted(virtual_upload_permitted),
+        .upload_busy(upload_busy), .upload_completed(upload_completed),
+        .virtual_block_ready(virtual_block_ready), .virtual_block_sequence(virtual_block_sequence),
+        .virtual_read_address(virtual_read_address), .virtual_read_data(virtual_read_data),
         .snapshot_miso(snap_spi_miso),
         .snapshot_drive(snap_spi_drive)
     );
@@ -186,7 +205,7 @@ module mem_system_top #(parameter ISSIMU=0)
         .reset(reset),
         .qAddress(qAddress),
         .qDataValid(qDataValid),
-        .qOsdWrite(qOsdWrite),
+        .qMemoryWrite(qMemoryWrite),
         .qData(qData),
 
         .xClk(xClk),
@@ -196,7 +215,8 @@ module mem_system_top #(parameter ISSIMU=0)
         .xRamReady(BIST_finished),
         .xMcuReqWrite(RAMIn_request[RAMPORT_QSPI]),
         .xDout(RAMIn_din[RAMPORT_QSPI]),
-        .xAddress(RAMIn_addr[RAMPORT_QSPI])
+        .xAddress(RAMIn_addr[RAMPORT_QSPI]),
+        .xUploadBusy(upload_busy), .xUploadCompletionSequence(upload_completed)
     );
     
     mm_burst_read_to_stream #(

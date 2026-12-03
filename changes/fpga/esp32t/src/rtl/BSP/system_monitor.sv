@@ -4,6 +4,16 @@ module system_monitor #(parameter STANDBY_HOLD_TICKS = 150) (
     output reg snap_cmd_toggle = 0, output reg [6:0] snap_cmd,
     output reg [79:0] snap_cmd_data,
     input snap_reply_toggle, input [79:0] snap_reply,
+    output reg cart_request_valid,
+    output reg [63:0] cart_request,
+    input cart_request_ready,
+    input virtual_response_valid,
+    input [2:0] virtual_response_operation,
+    input [7:0] virtual_response_tag,
+    input [3:0] virtual_response_status,
+    input [2:0] virtual_response_count,
+    input [31:0] virtual_response_data,
+    output cart_response_ready,
     input               appear_off,
     input               clk,
     input               reset,
@@ -63,15 +73,36 @@ module system_monitor #(parameter STANDBY_HOLD_TICKS = 150) (
     localparam [1:0] PALETTE_HOTKEY_EVENT_UP   = 2'd1;
     localparam [1:0] PALETTE_HOTKEY_EVENT_DOWN = 2'd2;
 
-    localparam NUM_CH = 11;
+    localparam NUM_CH = 12;
+    localparam [3:0] VIRTUAL_REPLY_CHANNEL = 4'd11;
+    reg virtual_response_valid_d;
+    wire new_virtual_reply = virtual_response_valid && !virtual_response_valid_d;
     wire [$clog2(NUM_CH)-1:0] tx_channel;
     wire write_done;
+    assign cart_response_ready = write_done && tx_channel == VIRTUAL_REPLY_CHANNEL;
 
     wire    [6:0]   rx_address;
     wire    [79:0]  rx_data;
     wire            rx_data_val;
 
     wire [7:0] rx_length;
+    always @(posedge clk or posedge reset) begin
+        if (reset) begin
+            cart_request_valid <= 1'b0;
+            cart_request <= 64'd0;
+            virtual_response_valid_d <= 1'b0;
+        end else begin
+            virtual_response_valid_d <= virtual_response_valid;
+            if (cart_request_ready) cart_request_valid <= 1'b0;
+            if (!cart_request_valid && rx_data_val && rx_address == 7'h0e &&
+                rx_length == 8 && rx_data[63:56] == 8'h07 &&
+                rx_data[47:32] == 16'h5643) begin
+                cart_request <= rx_data[63:0];
+                cart_request_valid <= 1'b1;
+            end
+        end
+    end
+
     reg [1:0] snap_reply_sync = 0;
     reg snap_reply_seen = 0;
     reg [79:0] snap_tx_data;
@@ -211,7 +242,7 @@ module system_monitor #(parameter STANDBY_HOLD_TICKS = 150) (
                 if(rx_address == 7'd4) begin
                     system_control  <=  rx_data[15:0];
                 end
-                if(rx_address == 7'hE) begin
+                if(rx_address == 7'hE && rx_length == 2) begin
                     // Keep this in sync with MCU fpga_tx.c kTxCmd_GBCColorTemp = 0xE.
                     // GBC color temperature level (len 2): [level][0x00]
                     gbc_color_temp <= (rx_data[15:8] != 8'd0 || rx_data[7:0] == 8'd0) ? rx_data[15:8] : rx_data[7:0];
@@ -512,7 +543,8 @@ module system_monitor #(parameter STANDBY_HOLD_TICKS = 150) (
       end
    end
 
-    wire [6:0] tx_address;
+    wire [6:0] arbiter_tx_address;
+    wire [6:0] tx_address = (arbiter_tx_address == 7'd11) ? 7'h0a : arbiter_tx_address;
     wire       write;
 
 
@@ -541,6 +573,7 @@ module system_monitor #(parameter STANDBY_HOLD_TICKS = 150) (
 
     wire [NUM_CH-1:0] channelsNewDataValid =
     {
+        new_virtual_reply,                            // Virtual cartridge reply
         new_snap_reply,                               // Snapshot mailbox
         request_gpd,                                  // Game Palette Data
         ~menuDisabled | request_SystemStatusExtended, // System Status Extended
@@ -548,8 +581,7 @@ module system_monitor #(parameter STANDBY_HOLD_TICKS = 150) (
         ~menuDisabled | request_version,              // version info
         ~menuDisabled,                                // pmic sys status
         ~menuDisabled,                                // System Control
-        ~menuDisabled | updateBrightness |
-            (system_control[15] && !standby && standby_tick), // Wheel update every 10 ms during Bluetooth playback
+        ~menuDisabled | updateBrightness,             // Audio / brightness
         ~menuDisabled | request_buttons,              // Buttons
         (~menuDisabled & transmitVolt & bat_is_LI),   // Lithium
         (~menuDisabled & transmitVolt & ~bat_is_LI)   // AA
@@ -568,7 +600,8 @@ module system_monitor #(parameter STANDBY_HOLD_TICKS = 150) (
                               (tx_channel == 7) ? 8'd4 : // reserved
                               (tx_channel == 8) ? 8'd4 : // System Status Extended
                               (tx_channel == 9) ? 8'd8 : // BG Palette Data
-                              (tx_channel == 10) ? 8'd10 : 8'd1;
+                              (tx_channel == 10) ? 8'd10 :
+                              (tx_channel == VIRTUAL_REPLY_CHANNEL) ? 8'd8 : 8'd1;
 
     wire [7:0] tx_bytepos;
 
@@ -589,6 +622,14 @@ module system_monitor #(parameter STANDBY_HOLD_TICKS = 150) (
         if (tx_channel == 10 && tx_bytepos < 10)
             tx_senddata = snap_tx_data[79 - tx_bytepos*8 -: 8];
         else case ({tx_channel, tx_bytepos})
+            {VIRTUAL_REPLY_CHANNEL, 8'd0}: tx_senddata = {5'd0, virtual_response_operation};
+            {VIRTUAL_REPLY_CHANNEL, 8'd1}: tx_senddata = virtual_response_tag;
+            {VIRTUAL_REPLY_CHANNEL, 8'd2}: tx_senddata = {4'd0, virtual_response_status};
+            {VIRTUAL_REPLY_CHANNEL, 8'd3}: tx_senddata = {5'd0, virtual_response_count};
+            {VIRTUAL_REPLY_CHANNEL, 8'd4}: tx_senddata = virtual_response_data[7:0];
+            {VIRTUAL_REPLY_CHANNEL, 8'd5}: tx_senddata = virtual_response_data[15:8];
+            {VIRTUAL_REPLY_CHANNEL, 8'd6}: tx_senddata = virtual_response_data[23:16];
+            {VIRTUAL_REPLY_CHANNEL, 8'd7}: tx_senddata = virtual_response_data[31:24];
             // AA battery
             {4'd0, 8'd0}:    tx_senddata = {pcb_version, 1'd0, volt[13:8]}; 
             {4'd0, 8'd1}:    tx_senddata = volt[7:0];        
@@ -681,7 +722,7 @@ module system_monitor #(parameter STANDBY_HOLD_TICKS = 150) (
 
     system_monitor_arbiter
     #(
-        .NUM_CH(NUM_CH), .REPLY_CH(10)
+        .NUM_CH(NUM_CH), .REPLY_CH(10), .SECOND_REPLY_CH(VIRTUAL_REPLY_CHANNEL)
     ) u_system_monitor_arbiter
     (
         .clk(clk),
@@ -690,7 +731,7 @@ module system_monitor #(parameter STANDBY_HOLD_TICKS = 150) (
         .menuDisabled(menuDisabled),
         .channelsNewDataValid(channelsNewDataValid),
         .uart_tx_busy(uart_tx_busy),
-        .tx_address(tx_address),
+        .tx_address(arbiter_tx_address),
         .tx_channel(tx_channel),
         .write_done(write_done),
         .write(write)

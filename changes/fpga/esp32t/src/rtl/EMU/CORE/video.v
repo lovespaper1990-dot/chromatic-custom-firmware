@@ -24,6 +24,7 @@ module video (
 	input  clk,
 	input  ce, // 4 Mhz cpu clock
 	input  ce_cpu, // 4 or 8Mhz
+	input  dma_wait,
 	input  isGBC,
 	input  isGBC_mode,
 	input  megaduck,
@@ -44,6 +45,8 @@ module video (
 	input  cpu_wr,
 	input [7:0] cpu_di,
 	output [7:0] cpu_do,
+	output [7:0] cpu_reg_do,
+	output [7:0] cpu_oam_do,
 
 	// output to lcd
 	output lcd_on,
@@ -147,7 +150,7 @@ end
 assign SaveStateBus_Dout = snapshot_readback;
 
 
-wire [7:0] oam_do;
+wire [7:0] oam_do, oam_q;
 wire [10:0] sprite_addr;
 
 wire sprite_found;
@@ -162,7 +165,7 @@ reg [9:0] dma_cnt;     // dma runs 4*160 clock cycles = 160us @ 4MHz
 
 // give dma access to oam
 wire [7:0] oam_addr = dma_active?dma_addr[7:0]:cpu_addr;
-wire oam_wr = dma_active?(dma_cnt[1:0] == 2):(cpu_wr && cpu_sel_oam && oam_cpu_allow);
+wire oam_wr = dma_active?((dma_cnt[1:0] == 2) && !dma_wait):(cpu_wr && cpu_sel_oam && oam_cpu_allow);
 wire [7:0] oam_di = dma_active?dma_data:cpu_di;
 
 // $ff40 LCDC
@@ -256,10 +259,10 @@ always @(posedge clk) begin
 		if(cpu_sel_reg && cpu_wr && (cpu_addr == 8'h46)) begin
 			dma_active <= 1'b1;
 			dma_cnt <= 10'd0;
-		end else if(dma_cnt != 160*4-1)
-			dma_cnt <= dma_cnt + 10'd1;
-		else
-			dma_active <= 1'b0;
+		end else if (!dma_wait) begin
+			if (dma_cnt != 160*4-1) dma_cnt <= dma_cnt + 10'd1;
+			else dma_active <= 1'b0;
+		end
 	end
 end
 
@@ -569,8 +572,13 @@ always @(posedge clk) begin
 end
 
 
-assign cpu_do =
-	cpu_sel_oam?oam_do:
+assign cpu_do = cpu_sel_oam ? oam_do : cpu_reg_do;
+// The core selects this byte only when OAM evaluation and rendering are
+// idle. Use the CPU address for the unused range and the shared RAM read
+// data directly, independent of the PPU's address-range check.
+assign cpu_oam_do = dma_active ? 8'hff :
+                    cpu_addr[7:4] < 4'ha ? oam_q : 8'h00;
+assign cpu_reg_do =
 	(cpu_addr == 8'h40)?lcdc:
 	(cpu_addr == 8'h41)?{1'b1,stat[6:3], lyc_match_l, mode}:
 	(cpu_addr == 8'h42)?scy:
@@ -1016,6 +1024,7 @@ sprites sprites (
 	.oam_addr_in( oam_addr     ),
 	.oam_di     ( oam_di       ),
 	.oam_do     ( oam_do       ),
+	.oam_q      ( oam_q        ),
 
 	.Savestate_OAMRAMAddr      (Savestate_OAMRAMAddr),     
 	.Savestate_OAMRAMRWrEn     (Savestate_OAMRAMRWrEn),    

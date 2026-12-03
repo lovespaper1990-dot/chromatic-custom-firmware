@@ -40,7 +40,7 @@ module snapshot_tb #(parameter RAM_CODE = 0);
     snapshot_control #(.STALL_BITS(9), .DIAGNOSTICS(1)) ctl(hclk,reset,supported,mailbox_id,command_toggle,cmd,payload,
         reply_toggle,reply,capture,restore,busy,core_req,core_read,core_addr,
         core_out,core_done,req_toggle,index,read_word,word_out,ack,word_in,core_loaded,core_abort,restart_core,active,debug_flags,
-        1'b0,1'b1,1'b0, , );
+        1'b0,1'b1,1'b0, , , 1'b0);
     reg memory_reset=0;
     wire ram_req, ram_read;
     wire [22:0] ram_addr;
@@ -220,7 +220,7 @@ module snapshot_diagnostics_off_case(input clk, output reg passed = 0);
     wire reply_toggle, active;
     wire [79:0] reply;
     snapshot_control #(.STALL_BITS(4)) ctl(
-        .clk(clk), .reset(reset), .supported(1'b1), .identity(64'd0),
+        .clk(clk), .virtual_type(8'd0), .virtual_ram_code(2'd0), .reset(reset), .supported(1'b1), .identity(64'd0), .virtual_source(1'b0),
         .cmd_toggle(command_toggle), .cmd(7'h20), .cmd_data(command_data),
         .reply_toggle(reply_toggle), .reply(reply), .active(active),
         .core_busy(1'b0), .core_req(1'b0), .core_read(1'b0),

@@ -62,13 +62,7 @@
         <File path="src/rtl/USB/USBUVCUART/usb2_0_softphy/usb2_0_softphy_top.v" type="file.verilog" enable="1"/>
         <File path="src/rtl/USB/USBUVCUART/usb_device_controller/usb_device_controller.v" type="file.verilog" enable="1"/>
         <File path="src/rtl/USB/USBUVCUART/usb_video/usb_defs.v" type="file.verilog" enable="1"/>
-        <File path="src/rtl/USB/USBUVCUART/usb_video/usb_descriptor_video.v" type="file.verilog" enable="1"/>
-        <File path="src/rtl/USB/USBUVCUART/usb_video/uvc_defs.v" type="file.verilog" enable="1"/>
-        <File path="src/rtl/USB/USBUVCUART/uvc_capture.v" type="file.verilog" enable="1"/>
-        <File path="src/rtl/USB/USBUVCUART/uvc_rgb_to_yuy2.v" type="file.verilog" enable="1"/>
-        <File path="src/rtl/USB/USBUVCUART/uvc_byte_fifo.v" type="file.verilog" enable="1"/>
-        <File path="src/rtl/USB/USBUVCUART/uvc_packetizer.v" type="file.verilog" enable="1"/>
-        <File path="src/rtl/USB/USBUVCUART/uvc_control.v" type="file.verilog" enable="1"/>
+        <File path="src/rtl/USB/USBUVCUART/usb_video/usb_descriptor_cdc.v" type="file.verilog" enable="1"/>
         <File path="src/rtl/USB/USBUVCUART/usbuvcuart_top.v" type="file.verilog" enable="1"/>
         <File path="src/top.v" type="file.verilog" enable="1"/>
         <File path="src/Gameboy_MiSTer/rtl/T80/T80_ALU.vhd" type="file.vhdl" enable="1"/>
@@ -98,5 +92,18 @@
         <File path="src/board/evt1_x2/evt1_x2.sdc" type="file.sdc" enable="1"/>
         <File path="sysMon.rao" type="file.gao" enable="0"/>
         <File path="src/rtl/BSP/tlv320regs.hex" type="file.other" enable="1"/>
+        <File path="src/rtl/BSP/virtual_cart_session_cdc.sv" type="file.verilog" enable="1"/>
+        <File path="src/rtl/BSP/virtual_cart_rtc_cdc.sv" type="file.verilog" enable="1"/>
+        <File path="src/rtl/BSP/virtual_cart_link.sv" type="file.verilog" enable="1"/>
+        <File path="src/rtl/BSP/maintenance_video_mux.sv" type="file.verilog" enable="1"/>
+        <File path="src/rtl/BSP/maintenance_video_source.sv" type="file.verilog" enable="1"/>
+        <File path="src/rtl/EMU/virtual_cart_cache.sv" type="file.verilog" enable="1"/>
+        <File path="src/rtl/EMU/virtual_cart_mapper.sv" type="file.verilog" enable="1"/>
+        <File path="src/rtl/EMU/virtual_cart_runtime.sv" type="file.verilog" enable="1"/>
+        <File path="src/Gameboy_MiSTer/rtl/mappers/mbc1.v" type="file.verilog" enable="1"/>
+        <File path="src/Gameboy_MiSTer/rtl/mappers/mbc2.v" type="file.verilog" enable="1"/>
+        <File path="src/rtl/EMU/virtual_mappers/mbc3.v" type="file.verilog" enable="1"/>
+        <File path="src/rtl/EMU/virtual_mappers/mbc5.v" type="file.verilog" enable="1"/>
+        <File path="src/rtl/EMU/virtual_mappers/huc1.v" type="file.verilog" enable="1"/>
     </FileList>
 </Project>

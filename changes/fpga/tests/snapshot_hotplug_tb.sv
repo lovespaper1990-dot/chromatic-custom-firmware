@@ -1,8 +1,9 @@
 `timescale 1ns/1ps
 module snapshot_hotplug_tb;
-   reg h=0, f=0, lock=0, present=0, finished=1, failed=0, alternate=0;
+   reg h=0, f=0, x=0, lock=0, present=0, finished=1, failed=0, alternate=0;
    always #30 h=~h;
-   reg fast_run=1;
+   always #7.5 x=~x;
+   reg fast_run=1, sd_session=0;
    always #3.75 begin if (fast_run) f=~f; end
    top board(.CART_DET(present));
    wire [14:0] address=board.scan_address;
@@ -13,7 +14,8 @@ module snapshot_hotplug_tb;
       if (address=='h14d) data='h7d;
       if (address=='h42 && alternate) data=8'hdd;
    end
-   wire valid=board.scan_supported && board.snapshot_ram_ready_sync[1];
+   wire valid=board.scan_supported && board.snapshot_ram_ready_sync[1] &&
+              !board.isolate_physical_cart;
    task hclock; @(posedge h); #1; endtask
    task tickcheck(input [1:0] expect_phase);
       hclock();
@@ -28,7 +30,10 @@ module snapshot_hotplug_tb;
    integer fast_events=0;
    always @(posedge board.memrst) if (lock && fast_run) fast_events=fast_events+1;
    initial begin
-      force board.hClk=h; force board.fClk=f; force board.lock_o=lock;
+      force board.hClk=h; force board.fClk=f; force board.xClk=x; force board.lock_o=lock;
+      // The full UART/session handshake is tested separately. Drive its
+      // output here to exercise the exact board clock-domain gates.
+      force board.virtual_session_g=sd_session;
       force board.cartridge_ready=1'b1; force board.latched_cart_rst_n=1'b1;
       force board.BIST_finished=finished; force board.BIST_failed=failed;
       force board.core_cart_d_in=data;
@@ -75,7 +80,35 @@ module snapshot_hotplug_tb;
       @(negedge h); failed=0;finished=1;
       hclock(); if(valid) $fatal(1,"early BIST recovery");
       hclock(); if(!valid) $fatal(1,"missing BIST recovery");
-      $display("PASS 10 narrow asynchronous pulses, 3 real hotplug pulses, two full ROM CRC identities, synchronous BIST gating");
+      fast_run=1; sd_session=1;
+      repeat(4) hclock();
+      if (board.scan_ready || board.scan_complete || valid || !board.isolate_physical_cart)
+         $fatal(1, "SD session did not suspend physical cartridge scanning");
+      @(negedge h); present=0;
+      repeat(32) @(posedge f); repeat(4) hclock();
+      alternate=0; @(negedge h); present=1;
+      repeat(32) @(posedge f); repeat(4) hclock();
+      if (fast_events!==3 || board.memrst || board.scan_ready || valid)
+         $fatal(1, "physical hotplug disrupted SD session");
+      if (board.virtual_xclock_running !== 2'b11)
+         $fatal(1, "SD PSRAM requester reset on physical hotplug");
+      sd_session=0;
+      repeat(4) hclock();
+      if (!board.scan_ready || board.scan_complete || valid || board.isolate_physical_cart)
+         $fatal(1, "removing virtual cart did not return physical probe");
+      fast_run=0;
+      scan(32'hdd608109);
+      @(negedge x); #1 lock=0; #1;
+      if (board.virtual_xclock_running !== 0)
+         $fatal(1, "PLL unlock did not reset SD PSRAM requester");
+      lock=1;
+      @(posedge x); #1;
+      if (board.virtual_xclock_running !== 2'b01)
+         $fatal(1, "SD PSRAM requester reset released early");
+      @(posedge x); #1;
+      if (board.virtual_xclock_running !== 2'b11)
+         $fatal(1, "SD PSRAM requester stayed in reset");
+      $display("PASS hotplug: narrow asynchronous pulses, BIST gating, physical CRCs, SD PSRAM isolation, and physical rescan after SD exit");
       $finish;
    end
    initial begin #100000000; $fatal(1,"watchdog"); end

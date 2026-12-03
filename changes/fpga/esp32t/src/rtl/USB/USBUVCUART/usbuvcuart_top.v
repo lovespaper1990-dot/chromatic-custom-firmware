@@ -1,25 +1,14 @@
-// usbuvc_top.v
+// CDC-only USB to ESP32 UART bridge.
 
 `include "usb_video/usb_defs.v"
-`include "usb_video/uvc_defs.v"
-`include "usb_video/uac_defs.v"
 
-`define UART_BASE_IFACE  8'd2
-`define UART_CTRL_IFACE  (`UART_BASE_IFACE)
-`define UART_DATA_IFACE  (`UART_BASE_IFACE + 1)
+`include "usb_video/uart_defs.v"
 
-module usbuvcuart_top #(parameter DEFAULT_SCALE_2X=1'b1)(
+module usbuvcuart_top (
     input               CLK_24MHz,
     input               ERST,
     output              pClk,
     output              usblocked,
-    input               hClk,
-    input               standby,
-    input               video_clk,
-    input               video_valid,
-    input               video_frame_start,
-    input   [17:0]      video_pixel,
-    input               video_line_end,
 
     input   [7:0]       playerNum,
 
@@ -29,10 +18,7 @@ module usbuvcuart_top #(parameter DEFAULT_SCALE_2X=1'b1)(
     output              E_UART_RTS   , // when UART_RTS = 0, UART This Device Ready to receive.
     input               UART_CTS   , // when UART_CTS = 0, UART Opposite Device Ready to receive.
 
-    input [15:0]        left,
-    input [15:0]        right,
 
-    output  [7:0]       debugs,
     inout               usb_dxp_io,
     inout               usb_dxn_io,
     input               usb_rxdp_i,
@@ -61,8 +47,6 @@ module usbuvcuart_top #(parameter DEFAULT_SCALE_2X=1'b1)(
     wire usb_suspend;
     wire usb_online;
     wire usb_rxpktval;
-    wire usb_sof;
-    wire sof_rise;
 
     wire PHY_TXREADY;
     wire PHY_RXACTIVE;
@@ -86,7 +70,6 @@ module usbuvcuart_top #(parameter DEFAULT_SCALE_2X=1'b1)(
     wire [3:0]  endpt_sel;
     wire        setup_active;
     wire        setup_val;
-    wire [7:0]  setup_data;
     wire        fclk_960M;
 
     wire [15:0] DESCROM_RADDR       ;
@@ -136,147 +119,26 @@ module usbuvcuart_top #(parameter DEFAULT_SCALE_2X=1'b1)(
         end
     end
 
-    //==============================================================
-    //======UVC pFrame Data
-
-    wire [11:0] uvc_txlen;
-    wire [7:0] frame_data;
-    wire [7:0] endpt0_dat;
-    wire [11:0] endpt0_txlen;
-    wire        endpt0_send;
-
-    wire [7:0]  video_txdat;
-    wire [11:0] video_txdat_len;
-    wire        video_txcork;
-
-    reg [1:0] standby_sync = 0;
-    always @(posedge pClk) standby_sync <= {standby_sync[0], standby};
-    reg [7:0]   audio_txdat;
-    reg [11:0]  audio_txdat_len;
-    reg         audio_txcork;
-
     localparam EP_CTRL = 4'd0;
-    localparam EP_VC = 4'd1;
-    localparam EP_VS = 4'd2;
     localparam EP_UART = 4'd3;
-    localparam EP_UAC = {`AUDIO_DATA_EP_NUM}[3:0];
 
     wire        cuart_txval;
     wire [ 7:0] cuart_txdat;
     wire [11:0] cuart_txdat_len;
 
-    wire        cuvc_txval;
-    wire [ 7:0] cuvc_txdat;
-    wire [11:0] cuvc_txdat_len;
+    assign usb_txdat = endpt_sel == EP_CTRL ? cuart_txdat :
+                       endpt_sel == EP_UART ? uart_txdat : 8'd0;
+    assign usb_txval = endpt_sel == EP_CTRL && cuart_txval;
+    assign usb_txdat_len = endpt_sel == EP_CTRL ? cuart_txdat_len :
+                           endpt_sel == EP_UART ? uart_txdat_len : 12'd0;
+    assign usb_txcork = endpt_sel == EP_CTRL ? 1'b0 :
+                        endpt_sel == EP_UART ? uart_txcork : 1'b1;
+    assign usb_rxrdy = endpt_sel == EP_CTRL || (endpt_sel == EP_UART && uart_rxrdy);
 
-    wire        cuac_txval;
-    wire [ 7:0] cuac_txdat;
-    wire [11:0] cuac_txdat_len;
-
-    assign endpt0_dat = cuart_txval ? cuart_txdat :
-                        cuvc_txval ? cuvc_txdat :
-                        cuac_txval ? cuac_txdat :
-                        8'd0;
-    assign endpt0_txlen = cuart_txval ? cuart_txdat_len :
-                        cuvc_txval ? cuvc_txdat_len :
-                        cuac_txval ? cuac_txdat_len :
-                        12'd0;
-    /* Right, assuming endpt_sel cannot change during transfer,
-     * mux functions signals onto USB Device Controller */
-    /* signals to Device Controller from EPs*/
-    assign usb_txdat = (endpt_sel == EP_CTRL) ? endpt0_dat[7:0] :
-                       (endpt_sel == EP_VS) ? video_txdat  :
-                       (endpt_sel == EP_UAC) ? (standby_sync[1] ? 8'd0 : audio_txdat) :
-                       uart_txdat;
-    /* only valid for ep0 */
-    assign endpt0_send = cuart_txval | cuvc_txval | cuac_txval;
-    assign usb_txval = (endpt_sel == EP_CTRL) ? endpt0_send : 1'b0;
-
-    assign usb_txdat_len = (endpt_sel == EP_CTRL) ? endpt0_txlen :
-                           (endpt_sel == EP_VS) ? video_txdat_len :
-                           (endpt_sel == EP_UART) ? uart_txdat_len :
-                           (endpt_sel == EP_UAC) ? audio_txdat_len :
-                           12'hFAE;
-
-    assign usb_txcork = (endpt_sel == EP_CTRL) ? 1'b0 :
-                        (endpt_sel == EP_VS) ? video_txcork :
-                        (endpt_sel == EP_UART) ? uart_txcork :
-                        (endpt_sel == EP_UAC) ? audio_txcork :
-                        1'b1;
-
-    assign usb_rxrdy = (endpt_sel == EP_UART) ? uart_rxrdy :
-                       (endpt_sel == EP_CTRL) ? 1'b1 : 1'b0;
-
-    /* Only the video endpoint uses high-bandwidth isochronous PIDs. */
-
-    /* signals from Device Controller to EPs*/
-    wire video_txact = (endpt_sel == EP_VS) ? usb_txact : 0;
-    wire audio_txact = (endpt_sel == EP_UAC) ? usb_txact : 0;
-    wire uart_txact = (endpt_sel == EP_UART) ? usb_txact : 0;
-
-    wire video_txpop = (endpt_sel == EP_VS) ? usb_txpop : 0;
-    wire audio_txpop = (endpt_sel == EP_UAC) ? usb_txpop : 0;
-    wire uart_txpop = (endpt_sel == EP_UART) ? usb_txpop : 0;
-
-    wire uart_rxact = (endpt_sel == EP_UART) ? usb_rxact : 0;
-
-    wire uart_rxval = (endpt_sel == EP_UART) ? usb_rxval : 0;
-
-    usbuac_ep audio_ep(
-        .rst(RESET_IN),
-        .pClk(pClk),
-        .usb_sof_rise(sof_rise),
-        .gClk(hClk),
-        .left(left),
-        .right(right),
-        .uac_txpop(audio_txpop),
-        .uac_txact(audio_txact),
-        .uac_txdat(audio_txdat),
-        .uac_txdat_len(audio_txdat_len),
-        .uac_txcork(audio_txcork));
-
-    wire [3:0] video_pid;
-    wire [3:0] iso_pid_data = endpt_sel == EP_VS ? video_pid : 4'b0011;
-
-    /* Handle Set Interface for sub-blocks */
-    wire [7:0] interface_alter_i;
-    wire [7:0] interface_alter_o;
-    wire [7:0] interface_sel;
-    wire       interface_update;
-
-    wire [7:0] uart_iface_alter;
-    wire [7:0] uvc_iface_alter;
-    wire [7:0] uac_iface_alter;
-
-    interface_alt_select uart_interface(
-        .RESET_IN(RESET_IN),
-        .pClk(pClk),
-        .interface_update(interface_update & (interface_sel == `UART_DATA_IFACE)),
-        .interface_alter_i(interface_alter_o),
-        .interface_alter_o(uart_iface_alter)
-    );
-
-    interface_alt_select uvc_interface(
-        .RESET_IN(RESET_IN | usb_busreset),
-        .pClk(pClk),
-        .interface_update(interface_update & (interface_sel == `UVC_VS_INTERFACE)),
-        .interface_alter_i(interface_alter_o),
-        .interface_alter_o(uvc_iface_alter)
-    );
-
-    interface_alt_select uac_interface(
-        .RESET_IN(RESET_IN),
-        .pClk(pClk),
-        .interface_update(interface_update & (interface_sel == `UAC_AS_INTERFACE)),
-        .interface_alter_i(interface_alter_o),
-        .interface_alter_o(uac_iface_alter)
-    );
-
-    assign interface_alter_i =
-        (interface_sel == `UART_DATA_IFACE) ?  uart_iface_alter :
-        (interface_sel == `UVC_VS_INTERFACE) ?  uvc_iface_alter :
-        (interface_sel == `UAC_AS_INTERFACE) ?  uac_iface_alter :
-        8'd0;
+    wire uart_txact = endpt_sel == EP_UART && usb_txact;
+    wire uart_txpop = endpt_sel == EP_UART && usb_txpop;
+    wire uart_rxact = endpt_sel == EP_UART && usb_rxact;
+    wire uart_rxval = endpt_sel == EP_UART && usb_rxval;
 
     USB_Device_Controller_Top u_usb_device_controller_top (
              .clk_i                 (pClk          )
@@ -288,7 +150,7 @@ module usbuvcuart_top #(parameter DEFAULT_SCALE_2X=1'b1)(
             ,.txdat_i             (usb_txdat)
             ,.txval_i             (usb_txval           )
             ,.txdat_len_i         (usb_txdat_len)
-            ,.txiso_pid_i         (iso_pid_data        )
+            ,.txiso_pid_i         (4'b0011              )
             ,.txcork_i            (usb_txcork)
             ,.txpop_o             (usb_txpop           )
             ,.txact_o             (usb_txact           )
@@ -300,11 +162,11 @@ module usbuvcuart_top #(parameter DEFAULT_SCALE_2X=1'b1)(
             ,.rxpktval_o          (usb_rxpktval        )
             ,.setup_o             (setup_active        )
             ,.endpt_o             (endpt_sel           )
-            ,.sof_o               (usb_sof             )
-            ,.inf_alter_i         (interface_alter_i   )
-            ,.inf_alter_o         (interface_alter_o   )
-            ,.inf_sel_o           (interface_sel       )
-            ,.inf_set_o           (interface_update    )
+            ,.sof_o               (                    )
+            ,.inf_alter_i         (8'd0                )
+            ,.inf_alter_o         (                    )
+            ,.inf_sel_o           (                    )
+            ,.inf_set_o           (                    )
             ,.descrom_rdata_i     (DESCROM_RDAT        )
             ,.descrom_raddr_o     (DESCROM_RADDR       )
             ,.desc_dev_addr_i       (DESC_DEV_ADDR       )
@@ -346,16 +208,14 @@ module usbuvcuart_top #(parameter DEFAULT_SCALE_2X=1'b1)(
             ,.utmi_reset_o          (PHY_RESET         )
          );
 
-    wire [63:0] serial;
     //==============================================================
     //======USB Device descriptor Demo
-    usb_desc
+    usb_cdc_desc
     #(
 
              .VENDORID    (16'h374E)
-            ,.DEFAULT_SCALE_2X(DEFAULT_SCALE_2X)
             ,.PRODUCTID   (16'h013f)
-            ,.VERSIONBCD  (16'h0200)
+            ,.VERSIONBCD  (16'h0201)
             ,.HSSUPPORT   (1)
             ,.SELFPOWERED (0)
     )
@@ -363,7 +223,7 @@ module usbuvcuart_top #(parameter DEFAULT_SCALE_2X=1'b1)(
          .CLK                    (pClk          )
         ,.RESET                  (RESET_IN            )
         ,.playerNum              (playerNum)
-        ,.serial                 (serial)
+        ,.high_speed             (usb_highspeed)
         ,.i_descrom_raddr        (DESCROM_RADDR       )
         ,.o_descrom_rdat         (DESCROM_RDAT        )
         ,.o_desc_dev_addr        (DESC_DEV_ADDR       )
@@ -511,108 +371,6 @@ module usbuvcuart_top #(parameter DEFAULT_SCALE_2X=1'b1)(
         .s_parity1_type(s_parity1_type),
         .s_data1_bits(s_data1_bits));
 
-    wire committed_scale_2x;
-    uvc_control #(.DEFAULT_SCALE_2X(DEFAULT_SCALE_2X)) uvc_if_ctrl(
-        .reset(RESET_IN | usb_busreset),
-        .clk(pClk),
-        .header_ready(header_ready),
-        .request_type(bmRequestType),
-        .request(bRequest),
-        .value(wValue),
-        .index(wIndex),
-        .length(wLength),
-        .offset(cdata_ofs),
-        .rxdata(usb_rxdat),
-        .rxact(usb_rxact),
-        .rxvalid(usb_rxval),
-        .txpop(usb_txpop),
-        .txvalid(cuvc_txval),
-        .txlength(cuvc_txdat_len),
-        .txdata(cuvc_txdat),
-        .scale_2x(committed_scale_2x)
-    );
-
-    ctrl_uac uac_if_ctrl(
-        .RESET_IN(RESET_IN),
-        .pClk(pClk),
-        .header_ready(header_ready),
-        .bmRequestType(bmRequestType),
-        .bRequest(bRequest),
-        .wValue(wValue),
-        .wIndex(wIndex),
-        .wLength(wLength),
-        .cdata_ofs(cdata_ofs),
-        .usb_rxdat(usb_rxdat),
-        .usb_rxact(usb_rxact),
-        .usb_rxval(usb_rxval),
-        .usb_txpop(usb_txpop),
-        .usb_txval(cuac_txval),
-        .usb_txdat_len(cuac_txdat_len),
-        .usb_txdat(cuac_txdat));
-
-    wire capture_reset = RESET_IN | usb_busreset;
-    wire capture_frame_start, capture_scale_2x, capture_pixel_valid;
-    wire [17:0] capture_pixel;
-    wire capture_byte_valid;
-    wire [7:0] capture_byte;
-    wire capture_overflow;
-    wire stream_enabled = usb_highspeed && !usb_suspend &&
-                          (uvc_iface_alter == 1 || uvc_iface_alter == 2);
-    uvc_capture capture (
-        .reset(capture_reset),
-        .source_clk(video_clk),
-        .source_frame_start(video_frame_start),
-        .source_line_end(video_line_end),
-        .source_valid(video_valid),
-        .source_pixel(video_pixel),
-        .usb_clk(pClk),
-        .scale_2x(committed_scale_2x),
-        .frame_start(capture_frame_start),
-        .frame_scale_2x(capture_scale_2x),
-        .pixel_valid(capture_pixel_valid),
-        .pixel(capture_pixel)
-    );
-    uvc_rgb_to_yuy2 capture_color (
-        .clk(pClk),
-        .reset(capture_reset | capture_frame_start),
-        .pixel_valid(capture_pixel_valid),
-        .pixel(capture_pixel),
-        .byte_valid(capture_byte_valid),
-        .byte_data(capture_byte)
-    );
-    uvc_packetizer capture_packets (
-        .clk(pClk),
-        .reset(capture_reset),
-        .enabled(stream_enabled),
-        .high_bandwidth(uvc_iface_alter == 2),
-        .frame_start(capture_frame_start),
-        .frame_bytes(capture_scale_2x ? 18'd184320 : 18'd46080),
-        .byte_valid(capture_byte_valid),
-        .byte_data(capture_byte),
-        .sof(usb_sof),
-        .txact(video_txact),
-        .txpop(video_txpop),
-        .txdata(video_txdat),
-        .txlength(video_txdat_len),
-        .cork(video_txcork),
-        .pid(video_pid),
-        .overflow(capture_overflow)
-    );
-
-    // Retain the existing audio SOF edge detector in the USB domain.
-    reg sof_d0, sof_d1;
-    always @(posedge pClk) begin
-        if (RESET_IN) begin
-            sof_d0 <= 0;
-            sof_d1 <= 0;
-        end else begin
-            sof_d0 <= usb_sof;
-            sof_d1 <= sof_d0;
-        end
-    end
-    assign sof_rise = sof_d0 & ~sof_d1;
-    assign debugs = {capture_overflow, stream_enabled, capture_scale_2x,
-        capture_frame_start, capture_byte_valid, video_txact, usb_sof, video_txpop};
     //==============================================================
     //======UART
     wire [15:0] uart_tx_data    ;
@@ -702,26 +460,6 @@ module delay(input rst, input clk, input in, output out);
 
 endmodule
 
-module interface_alt_select(
-    input RESET_IN,
-    input pClk,
-    input interface_update,
-    input [7:0] interface_alter_i,
-    output [7:0] interface_alter_o);
-
-    reg [7:0] interface_alt_sel;
-
-    assign interface_alter_o = interface_alt_sel;
-
-    always @(posedge pClk) begin
-        if (RESET_IN) begin
-            interface_alt_sel <= 8'd0;
-        end else if (interface_update) begin
-            interface_alt_sel <= interface_alter_i;
-        end
-    end
-endmodule
-
 module ctrl_uart(
     input RESET_IN,
     input pClk,
@@ -799,6 +537,8 @@ module ctrl_uart(
             end
         end
 endmodule
+
+`include "usb_video/uac_defs.v"
 
 module ctrl_uac(
     input RESET_IN,

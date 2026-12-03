@@ -9,7 +9,12 @@
 /* A/B generations: an interrupted write leaves the other generation intact.
  * Header = 4-byte format identifier, 8-byte FPGA ROM identity, BE32 generation.
  * Trailer = CRC32 of header + all words, big endian. */
-enum { HEADER_BYTES = 16, CHUNK_WORDS = 16 };
+enum {
+    HEADER_BYTES = 4 + SNAP_ID_BYTES + 4,
+    VIRTUAL_HEADER_BYTES = 4 + SNAP_VIRTUAL_DIGEST_BYTES + 4,
+    MAPPED_HEADER_BYTES = VIRTUAL_HEADER_BYTES + 4,
+    CHUNK_WORDS = 16,
+};
 typedef struct {
     uint32_t generation;
     uint32_t crc;
@@ -17,16 +22,51 @@ typedef struct {
 // Version 2 requires the physical cartridge timing state at stream word 64.
 // Old ROM-only snapshots cannot safely resume that bus from another phase.
 static const uint8_t format[4] = {'C','S','S',2};
-static bool core_word_valid(uint16_t index, const uint8_t word[SNAP_WORD_BYTES])
+// RAM-less SD snapshot v1: 4-byte magic, full SHA-256, BE32 generation.
+// The distinct core timing marker describes a virtual game bus.
+static const uint8_t virtual_format[4] = {'C','S','S',3};
+// Mapped SD snapshot: CSS3's header fields followed by type, RAM code and
+// two reserved zero bytes. Word 64 carries the matching mapper state.
+static const uint8_t mapped_format[4] = {'C','S','S',4};
+static const uint8_t virtual_identity[SNAP_ID_BYTES] = {0, 0, 0, 'S', 'D', 'V', 'S', 1};
+typedef struct {
+    const uint8_t *id;
+    const snap_virtual_spec_t *virtual_spec;
+    uint16_t words;
+} slot_layout_t;
+
+bool snap_stream_word_valid(const snap_virtual_spec_t *spec, uint16_t index,
+                            const uint8_t word[SNAP_WORD_BYTES])
 {
     // The core only accepts a stream with its 32-bit size marker in word 0.
     if (index == 0)
         return word[0] == 0 && word[1] == 0 && word[2] == 0xb0 && word[3] == 0xca;
-    return index != 64 || (word[0] == 0xc5 && word[1] == 0x07);
+    if (index != SNAP_MAPPER_WORD) return true;
+    if (word[0] != 0xc5) return false;
+    if (!spec) return word[1] == 7;
+    if (!spec->cart_type) return word[1] == 8;
+    return word[1] == 9 && word[2] == spec->cart_type &&
+        word[3] == spec->ram_code && word[4] == 0 && word[5] == 0;
+}
+
+bool snap_is_virtual_identity(const uint8_t id[SNAP_ID_BYTES])
+{
+    const uint8_t mapped_suffix[] = {'D', 'V', 'S', 2};
+    return memcmp(id, virtual_identity, sizeof virtual_identity) == 0 ||
+        (id[0] == 0xff && id[2] == 0 && memcmp(id + 4, mapped_suffix, sizeof mapped_suffix) == 0);
+}
+
+bool snap_virtual_identity_matches(const uint8_t id[SNAP_ID_BYTES], const snap_virtual_spec_t *spec)
+{
+    if (!snap_virtual_word_count(spec->cart_type, spec->ram_code)) return false;
+    if (!spec->cart_type) return memcmp(id, virtual_identity, sizeof virtual_identity) == 0;
+    return id[0] == 0xff && snap_is_virtual_identity(id) &&
+        id[1] == spec->cart_type && id[3] == spec->ram_code;
 }
 
 uint16_t snap_word_count(const uint8_t id[SNAP_ID_BYTES])
 {
+    if (snap_is_virtual_identity(id)) return 0;
     // Core format includes 512 placeholder bytes even when RAM is absent.
     if (!id[0] && !id[1] && !id[2]) return SNAP_WORDS;
     if (id[0] >= 1 && id[0] <= 3) {
@@ -72,18 +112,49 @@ static uint32_t crc_update(uint32_t crc, const uint8_t *p, size_t len)
     return crc;
 }
 
-static snap_result_t read_slot(const char *path, const uint8_t *id, slot_record_t *record, snap_word_fn stage)
+static size_t make_header(const slot_layout_t *layout, uint32_t generation,
+                          uint8_t header[MAPPED_HEADER_BYTES])
+{
+    const snap_virtual_spec_t *spec = layout->virtual_spec;
+    const bool mapped = spec && spec->cart_type;
+    const size_t id_bytes = spec ? SNAP_VIRTUAL_DIGEST_BYTES : SNAP_ID_BYTES;
+    memcpy(header, mapped ? mapped_format : spec ? virtual_format : format, 4);
+    memcpy(header + 4, layout->id, id_bytes);
+    put32(header + 4 + id_bytes, generation);
+    if (!mapped) return 4 + id_bytes + 4;
+    header[VIRTUAL_HEADER_BYTES] = spec->cart_type;
+    header[VIRTUAL_HEADER_BYTES + 1] = spec->ram_code;
+    header[VIRTUAL_HEADER_BYTES + 2] = 0;
+    header[VIRTUAL_HEADER_BYTES + 3] = 0;
+    return MAPPED_HEADER_BYTES;
+}
+
+static snap_result_t read_formatted_slot(const char *path, const slot_layout_t *layout,
+                                         slot_record_t *record, snap_word_fn stage)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return errno == ENOENT ? SNAP_EMPTY : SNAP_IO;
-    uint8_t header[HEADER_BYTES], chunk[CHUNK_WORDS * SNAP_WORD_BYTES], tail[4];
+    uint8_t header[MAPPED_HEADER_BYTES], expected[MAPPED_HEADER_BYTES];
+    uint8_t chunk[CHUNK_WORDS * SNAP_WORD_BYTES], tail[4];
+    const bool is_virtual = layout->virtual_spec != NULL;
+    const size_t ident_bytes = is_virtual ? SNAP_VIRTUAL_DIGEST_BYTES : SNAP_ID_BYTES;
+    const size_t header_bytes = make_header(layout, 0, expected);
     snap_result_t rc = SNAP_INVALID;
-    if (fread(header, 1, sizeof header, f) != sizeof header || memcmp(header, format, 4))
+    if (fread(header, 1, 4, f) != 4) goto done;
+    if (memcmp(header, expected, 4)) {
+        if (is_virtual && !memcmp(header, "CSS", 3)) rc = SNAP_WRONG;
         goto done;
-    uint16_t words = snap_word_count(header + 4);
+    }
+    if (fread(header + 4, 1, header_bytes - 4, f) != header_bytes - 4) goto done;
+    if (header_bytes == MAPPED_HEADER_BYTES &&
+        memcmp(header + VIRTUAL_HEADER_BYTES, expected + VIRTUAL_HEADER_BYTES, 4)) {
+        rc = SNAP_WRONG;
+        goto done;
+    }
+    uint16_t words = is_virtual ? layout->words : snap_word_count(header + 4);
     if (!words) goto done;
-    bool same_game = memcmp(header + 4, id, SNAP_ID_BYTES) == 0;
-    uint32_t crc = crc_update(UINT32_MAX, header, sizeof header);
+    bool same_game = memcmp(header + 4, layout->id, ident_bytes) == 0;
+    uint32_t crc = crc_update(UINT32_MAX, header, header_bytes);
     for (uint16_t first = 0; first < words; first += CHUNK_WORDS) {
         unsigned count = words - first;
         if (count > CHUNK_WORDS) count = CHUNK_WORDS;
@@ -92,7 +163,7 @@ static snap_result_t read_slot(const char *path, const uint8_t *id, slot_record_
         crc = crc_update(crc, chunk, bytes);
         for (unsigned j = 0; j < count; ++j) {
             uint8_t *word = chunk + j * SNAP_WORD_BYTES;
-            if (!core_word_valid(first + j, word)) goto done;
+            if (!snap_stream_word_valid(layout->virtual_spec, first + j, word)) goto done;
             if (same_game && stage) {
                 snap_result_t status = stage(first + j, word);
                 if (status != SNAP_OK) { rc = status; goto done; }
@@ -101,7 +172,7 @@ static snap_result_t read_slot(const char *path, const uint8_t *id, slot_record_
     }
     if (fread(tail, 1, sizeof tail, f) == sizeof tail &&
         read32(tail) == ~crc && fgetc(f) == EOF && !ferror(f)) {
-        record->generation = read32(header + 12);
+        record->generation = read32(header + 4 + ident_bytes);
         record->crc = ~crc;
         rc = same_game ? SNAP_OK : SNAP_WRONG;
     }
@@ -111,19 +182,24 @@ done:
     return rc;
 }
 
-static snap_result_t write_slot(const char *path, const uint8_t *id, uint32_t generation, snap_word_fn capture,
-                                slot_record_t *record)
+static snap_result_t read_slot(const char *path, const uint8_t *id,
+                               slot_record_t *record, snap_word_fn stage)
 {
-    uint8_t header[HEADER_BYTES], chunk[CHUNK_WORDS * SNAP_WORD_BYTES], tail[4];
-    memcpy(header, format, 4);
-    memcpy(header + 4, id, SNAP_ID_BYTES);
-    put32(header + 12, generation);
+    const slot_layout_t physical = {.id = id};
+    return read_formatted_slot(path, &physical, record, stage);
+}
+
+static snap_result_t write_slot(const char *path, const slot_layout_t *layout,
+                                uint32_t generation, snap_word_fn capture, slot_record_t *record)
+{
+    uint8_t header[MAPPED_HEADER_BYTES], chunk[CHUNK_WORDS * SNAP_WORD_BYTES], tail[4];
+    const size_t header_bytes = make_header(layout, generation, header);
     FILE *f = fopen(path, "wb");
     if (!f) return SNAP_IO;
-    uint16_t words = snap_word_count(id);
-    uint32_t crc = crc_update(UINT32_MAX, header, sizeof header);
+    uint16_t words = layout->words;
+    uint32_t crc = crc_update(UINT32_MAX, header, header_bytes);
     snap_result_t rc = SNAP_IO;
-    if (fwrite(header, 1, sizeof header, f) != sizeof header) goto done;
+    if (fwrite(header, 1, header_bytes, f) != header_bytes) goto done;
     for (uint16_t first = 0; first < words; first += CHUNK_WORDS) {
         unsigned count = words - first;
         if (count > CHUNK_WORDS) count = CHUNK_WORDS;
@@ -131,7 +207,7 @@ static snap_result_t write_slot(const char *path, const uint8_t *id, uint32_t ge
             uint8_t *word = chunk + j * SNAP_WORD_BYTES;
             snap_result_t status = capture(first + j, word);
             if (status != SNAP_OK) { rc = status; goto done; }
-            if (!core_word_valid(first + j, word)) { rc = SNAP_HW; goto done; }
+            if (!snap_stream_word_valid(layout->virtual_spec, first + j, word)) { rc = SNAP_HW; goto done; }
         }
         size_t bytes = count * SNAP_WORD_BYTES;
         if (fwrite(chunk, 1, bytes, f) != bytes) goto done;
@@ -171,29 +247,21 @@ static snap_result_t slot_directory(const char *base, const uint8_t id[SNAP_ID_B
     return n < 0 || n >= 64 ? SNAP_IO : SNAP_OK;
 }
 
-snap_result_t snap_slot_for_number(const char *base, const uint8_t id[SNAP_ID_BYTES],
-                                   unsigned slot_number, bool loading, snap_word_fn transfer)
+static snap_result_t use_slot(const char *first_path, const char *second_path,
+                             const slot_layout_t *layout, bool loading, snap_word_fn transfer)
 {
-    if (!slot_number || slot_number > SNAP_SLOT_COUNT) return SNAP_INVALID;
-    if (!snap_word_count(id)) return SNAP_UNSUPPORTED;
-    char directory[64];
-    snap_result_t directory_result = slot_directory(base, id, slot_number, !loading, directory);
-    if (directory_result != SNAP_OK) return directory_result;
-    char paths[2][64];
+    const char *const paths[2] = {first_path, second_path};
     slot_record_t records[2];
     snap_result_t status[2];
     int latest = -1;
     for (int i = 0; i < 2; ++i) {
-        int len = snprintf(paths[i], sizeof paths[i], "%s/%08lX.S%d", directory,
-                           (unsigned long)read32(id + 4), i);
-        if (len < 0 || (size_t)len >= sizeof paths[i]) return SNAP_IO;
-        status[i] = read_slot(paths[i], id, &records[i], NULL);
+        status[i] = read_formatted_slot(paths[i], layout, &records[i], NULL);
         if (status[i] == SNAP_OK && (latest < 0 || (int32_t)(records[i].generation - records[latest].generation) > 0))
             latest = i;
     }
     if (loading && latest >= 0) {
         slot_record_t staged;
-        snap_result_t rc = read_slot(paths[latest], id, &staged, transfer);
+        snap_result_t rc = read_formatted_slot(paths[latest], layout, &staged, transfer);
         if (rc != SNAP_OK) return rc;
         return staged.generation == records[latest].generation && staged.crc == records[latest].crc
                ? SNAP_OK : SNAP_INVALID;
@@ -207,14 +275,62 @@ snap_result_t snap_slot_for_number(const char *base, const uint8_t id[SNAP_ID_BY
         int dest = latest == 0 ? 1 : 0;
         uint32_t generation = latest < 0 ? 1 : records[latest].generation + 1;
         slot_record_t written, on_card;
-        snap_result_t rc = write_slot(paths[dest], id, generation, transfer, &written);
+        snap_result_t rc = write_slot(paths[dest], layout, generation, transfer, &written);
         if (rc != SNAP_OK) return rc;
         // Confirm the closed file can be read back before announcing success.
-        rc = read_slot(paths[dest], id, &on_card, NULL);
+        rc = read_formatted_slot(paths[dest], layout, &on_card, NULL);
         return rc == SNAP_OK && on_card.generation == written.generation && on_card.crc == written.crc
                ? SNAP_OK : SNAP_IO;
     }
     return status[0] == SNAP_EMPTY && status[1] == SNAP_EMPTY ? SNAP_EMPTY : SNAP_INVALID;
+}
+
+snap_result_t snap_slot_for_number(const char *base, const uint8_t id[SNAP_ID_BYTES],
+                                   unsigned slot_number, bool loading, snap_word_fn transfer)
+{
+    if (!slot_number || slot_number > SNAP_SLOT_COUNT || (!loading && !transfer)) return SNAP_INVALID;
+    const slot_layout_t physical = {.id = id, .words = snap_word_count(id)};
+    if (!physical.words) return SNAP_UNSUPPORTED;
+    char directory[64];
+    snap_result_t result = slot_directory(base, id, slot_number, !loading, directory);
+    if (result != SNAP_OK) return result;
+    char paths[2][64];
+    for (unsigned i = 0; i < 2; ++i) {
+        int length = snprintf(paths[i], sizeof paths[i], "%s/%08lX.S%u", directory,
+                              (unsigned long)read32(id + 4), i);
+        if (length < 0 || (size_t)length >= sizeof paths[i]) return SNAP_IO;
+    }
+    return use_slot(paths[0], paths[1], &physical, loading, transfer);
+}
+
+snap_result_t snap_virtual_slot_for_number(const char *base,
+                                          const snap_virtual_spec_t *spec,
+                                          unsigned slot_number, bool loading, snap_word_fn transfer)
+{
+    if (!base || !slot_number || slot_number > SNAP_SLOT_COUNT || !spec || (!loading && !transfer))
+        return SNAP_INVALID;
+    const uint16_t words = snap_virtual_word_count(spec->cart_type, spec->ram_code);
+    if (!words) return SNAP_UNSUPPORTED;
+    char name[2 * SNAP_VIRTUAL_DIGEST_BYTES + 1];
+    static const char digits[] = "0123456789ABCDEF";
+    for (unsigned i = 0; i < SNAP_VIRTUAL_DIGEST_BYTES; ++i) {
+        name[2 * i] = digits[spec->digest[i] >> 4];
+        name[2 * i + 1] = digits[spec->digest[i] & 15];
+    }
+    name[sizeof name - 1] = '\0';
+    char directory[128], paths[2][128];
+    int length = snprintf(directory, sizeof directory, "%s/%s", base, name);
+    if (length < 0 || (size_t)length >= sizeof directory) return SNAP_IO;
+    for (unsigned i = 0; i < 2; ++i) {
+        length = snprintf(paths[i], sizeof paths[i], "%s/SLOT%u.S%u", directory, slot_number, i);
+        if (length < 0 || (size_t)length >= sizeof paths[i]) return SNAP_IO;
+    }
+    if (!loading) {
+        if (mkdir(base, 0777) && errno != EEXIST) return SNAP_IO;
+        if (mkdir(directory, 0777) && errno != EEXIST) return SNAP_IO;
+    }
+    const slot_layout_t virtual_layout = {.id = spec->digest, .virtual_spec = spec, .words = words};
+    return use_slot(paths[0], paths[1], &virtual_layout, loading, transfer);
 }
 
 snap_result_t snap_slot(const char *directory, const uint8_t id[SNAP_ID_BYTES], bool loading, snap_word_fn transfer)

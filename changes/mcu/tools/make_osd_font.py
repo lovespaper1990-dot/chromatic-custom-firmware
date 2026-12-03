@@ -1,7 +1,8 @@
 """Build the menu font from fusion-pixel-8px-monospaced-zh_hans.bdf.
 
 Source: TakWolf/fusion-pixel-font release 2026.11.10, 8px monospaced BDF.
-Only the Chinese menu glyphs are included. Latin text uses fingfai.
+Include the menu glyphs and common simplified Chinese for ROM titles.
+Latin text uses fingfai.
 """
 import argparse
 import re
@@ -11,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SIZE = 8
 
 
-def read_glyphs(path, chars):
+def read_glyphs(path, chars, required):
     bdf = path.read_text()
     if 'FAMILY_NAME "Fusion Pixel 8px Mono zh_Hans"' not in bdf:
         raise ValueError("Expected the 8px monospaced Simplified Chinese BDF")
@@ -30,18 +31,31 @@ def read_glyphs(path, chars):
         for row, bits in enumerate(rows, top):
             cell[row] = int(bits, 16) >> x
         glyphs[char] = cell
-    missing = chars.difference(glyphs)
+    missing = required.difference(glyphs)
     if missing:
         raise ValueError(f"Missing menu glyphs: {sorted(missing)}")
     return glyphs
+
+
+def rom_title_characters():
+    common = {
+        bytes((row, column)).decode("gb2312", errors="ignore")
+        for row in range(0xb0, 0xd8)
+        for column in range(0xa1, 0xff)
+    }
+    common.discard("")
+    assert len(common) == 3755
+    return common | set("·—！（）《》〈〉「」『』【】：、，。＋－・")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("font", type=Path)
     messages = (ROOT / "components/common/osd_language.c").read_text()
-    chars = sorted({ch for ch in messages if ord(ch) > 127})
-    glyphs = read_glyphs(parser.parse_args().font, set(chars))
+    menu_chars = {ch for ch in messages if ord(ch) > 127}
+    glyphs = read_glyphs(parser.parse_args().font,
+                         menu_chars | rom_title_characters(), menu_chars)
+    chars = sorted(glyphs)
     first = ord(chars[0])
     bitmaps = []
     desc = ["    {0},"]

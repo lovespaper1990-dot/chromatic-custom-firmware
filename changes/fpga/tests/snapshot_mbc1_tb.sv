@@ -46,7 +46,7 @@ module snapshot_mbc1_tb #(parameter RAM_CODE = 3, parameter ROM_BITS = 5);
         !physical_addr[15] ? (8'ha5 ^ {1'b0,rom_window} ^ physical_addr[7:0]) :
         !physical_cs && ram_enabled && RAM_BYTES!=0 ? ram[ram_address] : 8'hff;
     integer ram_writes=0,control_writes=0;
-    snapshot_mbc5 dut(.clk(clk),.reset(reset),.enabled(enabled),.mbc1(1'b1),.ram_code(RAM_CODE[7:0]),
+    snapshot_mbc5 dut(.clk(clk), .virtual_ram(1'b0), .virtual_in(8'd0), .virtual_ready(1'b0),.reset(reset),.enabled(enabled),.mbc1(1'b1),.ram_code(RAM_CODE[7:0]),
         .active(active),.abort(abort_state),.restart_core(restart_core),
         .core_req(core_req),.core_read(core_read),.core_addr(core_addr),.core_out(core_out),
         .core_done(core_done),.core_in(core_in),.mem_req(mem_req),.mem_read(mem_read),

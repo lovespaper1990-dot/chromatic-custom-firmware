@@ -1,6 +1,11 @@
 #include "snapshot.h"
+#include "snapshot_sd.h"
+#include "cart_bulk.h"
+#include "cart_link.h"
+#include "rom_browser.h"
+#include "rom_import.h"
+#include "virtual_cart.h"
 #include <stdio.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 
 #include "driver/gpio.h"
@@ -19,8 +24,6 @@
 #include "lvgl.h"
 #include "gfx.h"
 #include "board.h"
-#include "bt_audio.h"
-#include "headphone_volume.h"
 #include "freertos/semphr.h"
 #include <string.h>
 #include "brightness.h"
@@ -83,36 +86,16 @@ static lv_disp_t *disp;
 #define PIXELSPERXFER 16*ROWS_PER_XFER_X10
 #define BYTESPERXFER PIXELSPERXFER*2
 
-static _Atomic unsigned pcm_calls, raw_blocks, output_blocks, spi_timeouts, spi_errors, wheel_replies;
-
-static bool has_signal(const uint8_t *data, size_t length)
-{
-    for (size_t i = 0; i < length; ++i)
-        if (data[i]) return true;
-    return false;
-}
-
-static int report_audio(int argc, char **argv)
-{
-    BTSelection view;
-    BT_GetSelection(0, &view);
-    printf("{\"state\":%d,\"streaming\":%d,\"saved\":%d,\"reconnect\":%d,"
-           "\"wheel\":%d,\"mute\":%d,\"calls\":%u,\"raw\":%u,\"output\":%u,"
-           "\"timeouts\":%u,\"errors\":%u,\"wheel_reads\":%u}\n",
-           view.state, BT_IsStreaming(), view.has_saved, view.auto_reconnect,
-           HeadphoneVolume_GetWheel(), SilentMode_GetState(), pcm_calls, raw_blocks,
-           output_blocks, spi_timeouts, spi_errors, wheel_replies);
-    return 0;
-}
-
 static int report_snapshot(int argc, char **argv)
 {
     if (argc == 1) {
         Snapshot_PrintDiagnostics();
         return 0;
     }
-    if (argc == 2 && !strcmp(argv[1], "files")) {
-        bool accepted = Snapshot_ListFiles();
+    if (argc >= 2 && !strcmp(argv[1], "files")) {
+        bool virtual_files = argc == 3 && !strcmp(argv[2], "virtual");
+        if (argc != 2 && !virtual_files) goto usage;
+        bool accepted = virtual_files ? Snapshot_ListVirtualFiles() : Snapshot_ListFiles();
         Snapshot_PrintDiagnostics();
         return accepted ? 0 : 1;
     }
@@ -135,39 +118,18 @@ static int report_snapshot(int argc, char **argv)
         return accepted ? 0 : 1;
     }
 usage:
-    printf("Usage: snapshot [files|save [1|2|3]|import OLD_ID_16HEX]\n");
+    printf("Usage: snapshot [files [virtual]|save [1|2|3]|import OLD_ID_16HEX]\n");
     return 1;
-}
-
-// Poll on the same bus as the PCM data. Older FPGA builds leave MISO
-// undriven for this command; only accept a framed and complemented reply.
-static void read_headphone_wheel(void)
-{
-    static int64_t next_poll_us;
-    int64_t now = esp_timer_get_time();
-    if (now < next_poll_us) return;
-    next_poll_us = now + 25000;
-    spi_transaction_ext_t read = {
-        .base = {.cmd = 0x16, .flags = SPI_TRANS_VARIABLE_ADDR |
-                 SPI_TRANS_VARIABLE_DUMMY | SPI_TRANS_USE_RXDATA, .rxlength = 32},
-        .dummy_bits = 7,
-    };
-    if (spi_device_transmit(spi, &read.base) != ESP_OK) return;
-    const uint8_t *p = read.base.rx_data;
-    if (p[0] == 0x57 && p[1] <= 127 && (p[1] ^ p[2]) == 0xff && p[3] == 0xa6) {
-        HeadphoneVolume_SetStreamWheel(p[1]);
-        ++wheel_replies;
-    }
 }
 
 static bool snapshot_spi_transfer(bool read, uint8_t *packet, size_t bytes)
 {
     // The display can own the bus for a whole 45-transaction refresh. Give
-    // it time to release the mutex even when audio or SD tasks preempt it.
+    // it time to release the mutex even when SD tasks preempt it.
     if (!packet || !bytes || bytes > 1026 || !spi_gate ||
         !xSemaphoreTake(spi_gate, pdMS_TO_TICKS(250))) return false;
     // Let the FPGA observe idle chip select after a cancelled block or
-    // a preceding display/audio transaction on the shared bus.
+    // a preceding display transaction on the shared bus.
     esp_rom_delay_us(1);
     spi_transaction_ext_t transfer = {
         .base = {
@@ -188,46 +150,6 @@ static bool snapshot_spi_transfer(bool read, uint8_t *packet, size_t bytes)
     return result == ESP_OK;
 }
 
-// One hardware chip select carries both quad OSD writes and standard SPI PCM reads.
-static int32_t read_headphone_audio(uint8_t *data, int32_t size)
-{
-    if (!data || size <= 0) return 0;
-    // Stereo 16-bit frames are atomic on the FPGA.
-    int32_t length = size & ~3;
-    if (length == 0) return 0;
-    ++pcm_calls;
-    if (!xSemaphoreTake(spi_gate, pdMS_TO_TICKS(20))) {
-        ++spi_timeouts;
-        memset(data, 0, length);
-        return length;
-    }
-    read_headphone_wheel();
-    for (int offset = 0; offset < length;) {
-        int chunk = MIN(length - offset, BYTESPERXFER);
-        spi_transaction_ext_t read = {
-            .base = {
-                .cmd = 0x15,
-                .flags = SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_DUMMY,
-                .rx_buffer = data + offset,
-                .rxlength = chunk * 8,
-            },
-            .address_bits = 0,
-            .dummy_bits = 7,
-        };
-        if (spi_device_transmit(spi, &read.base) != ESP_OK) {
-            ++spi_errors;
-            memset(data + offset, 0, length - offset);
-            break;
-        }
-        offset += chunk;
-    }
-    xSemaphoreGive(spi_gate);
-    if (has_signal(data, length)) ++raw_blocks;
-    HeadphoneVolume_Apply(data, length);
-    if (has_signal(data, length)) ++output_blocks;
-    return length;
-}
-
 static void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
 {
     // copy a buffer's content to a specific area of the display
@@ -245,7 +167,6 @@ static void lvglTimerTask(void* param)
     while(1)
     {
         // The task running lv_timer_handler should have lower priority than that running `lv_tick_inc`
-        BT_Service();
         lv_timer_handler();
         vTaskDelay(pdMS_TO_TICKS(30));
     }
@@ -374,6 +295,11 @@ static esp_console_dev_uart_config_t ReplHWConfig = ESP_CONSOLE_DEV_UART_CONFIG_
 void app_main(void)
 {
     Snapshot_Init();
+    Snapshot_AttachVirtualMode(VirtualCart_GetSnapshotIdentity,
+                               VirtualCart_PrepareBatterySnapshotRestore,
+                               VirtualCart_ResumeAfterSnapshotRestore);
+    SDCard_Init();
+    ESP_ERROR_CHECK(CartLink_Init());
     persist_storage_init();
     Mutex_Init();
 
@@ -427,6 +353,7 @@ void app_main(void)
     };
     spi_device_interface_config_t devcfg={
         .clock_speed_hz=40*1000*1000,           //Clock out at 40 MHz
+        .input_delay_ns=13,                     // Match the virtual cartridge QSPI read sampling.
         .mode=0,                                //SPI mode 0
         .spics_io_num=PIN_NUM_QSPI_CS,
         .queue_size=NUMTRANS,
@@ -447,8 +374,8 @@ void app_main(void)
     ESP_ERROR_CHECK(ret);
 
     spi_gate = xSemaphoreCreateMutexStatic(&spi_gate_storage);
+    CartBulk_Init(spi, spi_gate);
     Snapshot_AttachSPI(snapshot_spi_transfer);
-    BT_AttachAudio(read_headphone_audio, FPGA_Tx_SendSysCtl);
 
     ESP_LOGI(TAG, "Initialize LVGL library");
     lv_init();
@@ -484,25 +411,25 @@ void app_main(void)
     lv_obj_t *scr = lv_disp_get_scr_act(disp);
 
     OSD_Initialize();
+    ESP_ERROR_CHECK(RomBrowser_Init());
     OSD_Default_Init(scr);
     register_update_callbacks();
 
     Gfx_Start(scr);
 
-    BT_Restore();
     xTaskCreatePinnedToCore(lvglTimerTask, "lvgl Timer", kTimerTask_StackDepth, NULL, 4, NULL, 1);
 
     // Prompt to be printed before each line.
     ReplConfig.prompt = "mcu> ";
     ReplConfig.max_cmdline_length = 1024;
 
-    ReplHWConfig.rx_gpio_num = GPIO_NUM_35;
+    ReplHWConfig.rx_gpio_num = PIN_NUM_UART_CONSOLE_RX;
     ReplHWConfig.tx_gpio_num = GPIO_NUM_36;
 
     ESP_ERROR_CHECK(esp_console_new_repl_uart(&ReplHWConfig, &ReplConfig, &pRepl));
     esp_console_register_help_command();
-    const esp_console_cmd_t audio_command = {.command = "btaudio", .help = "Read headset and PCM status", .func = report_audio};
-    ESP_ERROR_CHECK(esp_console_cmd_register(&audio_command));
+    ESP_ERROR_CHECK(VirtualCart_RegisterConsoleCommands());
+    ESP_ERROR_CHECK(RomImport_Register());
     const esp_console_cmd_t snapshot_command = {.command = "snapshot", .help = "Read snapshot diagnostics, or save a test snapshot", .func = report_snapshot};
     ESP_ERROR_CHECK(esp_console_cmd_register(&snapshot_command));
     // All commands must be registered prior to starting the REPL

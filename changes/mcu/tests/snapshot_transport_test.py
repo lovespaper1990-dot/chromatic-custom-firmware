@@ -11,6 +11,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 source = (root / "components/snapshot/snapshot.c").read_text()
+slot_source = (root / "components/snapshot/slot.c").read_text()
 def function(name, source_text=source):
     match = re.search(r"^(?:static )?[\w *]+\b" + name + r"\([^;]*?\)\s*\{", source_text, re.M)
     if not match:
@@ -51,6 +52,9 @@ static bool block_transport, block_cached;
 static uint16_t block_first, block_count, block_filled;
 static int capability_mode, fail_prepare, fail_spi, reject_commit, corrupt_read;
 static int corrupt_once;
+static bool mapped_header;
+static unsigned bad_core_reads, bad_mapper_reads;
+static unsigned fail_write_number;
 static unsigned reads, writes, prepares, commits, legacy_calls;
 static uint16_t prepared_first;
 static bool prepared_write, wrote;
@@ -103,9 +107,9 @@ static snap_result_t exchange(uint8_t command, const uint8_t *data, size_t lengt
     return reject_commit ? SNAP_HW : SNAP_OK;
 }
 '''
-functions = "\n".join(function(n) for n in (
+functions = function("snap_stream_word_valid", slot_source) + "\n".join(function(n) for n in (
     "ticks_elapsed_ms", "hardware_error", "block_words", "block_crc16", "block_control",
-    "select_transport", "fetch_block", "fetch_word", "stage_word", "command_wait"))
+    "select_transport", "fetch_block", "verify_capture_header", "fetch_word", "stage_word", "command_wait"))
 tests = r'''
 // Serial bit oracle matches the FPGA's wire calculation independently of the
 // driver's nibble lookup; use it for both peer packets and host assertions.
@@ -129,6 +133,13 @@ static bool spi(bool read, uint8_t *packet, size_t bytes) {
         for (unsigned i = 0; i < count; ++i)
             for (unsigned j = 0; j < SNAP_WORD_BYTES; ++j)
                 packet[i*SNAP_WORD_BYTES+j] = byte_at(prepared_first+i, j);
+        if (mapped_header && prepared_first == 0) {
+            memcpy(packet, (uint8_t[]){0,0,0xb0,0xca}, 4);
+            uint8_t *mapper = packet + SNAP_MAPPER_WORD * SNAP_WORD_BYTES;
+            memcpy(mapper, (uint8_t[]){0xc5,9,0x1b,3,0,0}, 6);
+            if (bad_core_reads) { --bad_core_reads; packet[2] ^= 1; }
+            if (bad_mapper_reads) { --bad_mapper_reads; mapper[3] = 2; }
+        }
         uint16_t crc = wire_crc(packet, bytes - 2);
         packet[bytes-2] = crc >> 8; packet[bytes-1] = crc ^ (corrupt_read || corrupt_once);
         corrupt_once = 0;
@@ -140,12 +151,16 @@ static bool spi(bool read, uint8_t *packet, size_t bytes) {
         uint16_t crc = wire_crc(packet, bytes - 2);
         assert(packet[bytes-2] == (crc >> 8) && packet[bytes-1] == (crc & 0xff));
         wrote = true;
+        if (writes == fail_write_number) return false;
     }
     return !fail_spi;
 }
 static void reset(unsigned count) {
     atomic_store(&word_count, count); atomic_store(&transferred, 0);
     capability_mode = fail_prepare = fail_spi = reject_commit = corrupt_read = corrupt_once = 0;
+    fail_write_number = 0;
+    mapped_header = false;
+    bad_core_reads = bad_mapper_reads = 0;
     reads = writes = prepares = commits = legacy_calls = 0;
     spi_transfer = spi; block_cached = false;
     assert(select_transport() == SNAP_OK && block_transport);
@@ -191,9 +206,27 @@ int main(void) {
     for(unsigned j=0;j<8;++j) assert(word[j]==byte_at(0,j));
     reset(6309); fail_prepare=1;
     assert(fetch_word(0,word)==SNAP_LINK && !reads && !legacy_calls);
+    const snap_virtual_spec_t mbc5 = {.cart_type=0x1b, .ram_code=3};
+    reset(10341); mapped_header=true;
+    assert(verify_capture_header(&mbc5)==SNAP_OK && prepares==1 && reads==1);
+    assert(!atomic_load(&transferred));
+    assert(fetch_word(0,word)==SNAP_OK && prepares==1 && reads==1);
+    reset(10341); mapped_header=true; bad_core_reads=1;
+    assert(verify_capture_header(&mbc5)==SNAP_OK && prepares==2 && reads==2);
+    assert(fetch_word(0,word)==SNAP_OK && snap_stream_word_valid(&mbc5,0,word) && reads==2);
+    reset(10341); mapped_header=true; bad_mapper_reads=2;
+    assert(verify_capture_header(&mbc5)==SNAP_HW && prepares==2 && reads==2 && !block_cached);
+    assert(!atomic_load(&transferred) && !legacy_calls);
+    puts("PASS capture preflight: CRC-valid bad core marker rereads once, persistent mapper mismatch fails closed");
+    reset(6309); fail_write_number=2;
+    for(uint16_t i=0;i<256;++i) { word_at(i,word); assert(stage_word(i,word)==SNAP_OK); }
+    assert(prepares==3 && writes==3 && commits==2 && !legacy_calls);
     reset(6309); fail_spi=1;
     for(uint16_t i=0;i<128;++i) { word_at(i,word); assert(stage_word(i,word)==(i==127?SNAP_LINK:SNAP_OK)); }
-    assert(writes==1 && !commits && block_transport && !legacy_calls);
+    assert(prepares==2 && writes==2 && !commits && block_transport && !legacy_calls);
+    reset(6309); fail_prepare=1;
+    for(uint16_t i=0;i<128;++i) { word_at(i,word); assert(stage_word(i,word)==(i==127?SNAP_LINK:SNAP_OK)); }
+    assert(prepares==1 && !writes && !commits && !legacy_calls);
     reset(6309); reject_commit=1;
     for(uint16_t i=0;i<128;++i) { word_at(i,word); assert(stage_word(i,word)==(i==127?SNAP_HW:SNAP_OK)); }
     assert(commits==1 && !legacy_calls);
@@ -232,35 +265,72 @@ enum { ESP_OK, CAPTURE, RESTORE };
 static atomic_uint word_count, transferred;
 static char trace[32];
 static unsigned calls, expected_slot, made_dirs;
-static bool swapped, absent, unmount_fails;
-static snap_result_t capture_status, file_status;
+static bool swapped, absent, unmount_fails, mcu_virtual, fpga_virtual, changed_digest, word_transport;
+static uint8_t mcu_type, fpga_type;
+static bool block_transport;
+static snap_result_t capture_status, header_status, file_status, hold_status, restore_status, resume_status;
 static void event(char c) { size_t i = strlen(trace); assert(i+1<sizeof trace); trace[i]=c; trace[i+1]=0; }
 static void start_phase(const char *phase) { (void)phase; }
 static uint8_t original_id[SNAP_ID_BYTES] = {1,1,0,1,2,3,4,5};
-uint16_t snap_word_count(const uint8_t *id) { (void)id; return 6309; }
-static snap_result_t identity(uint8_t *id) {
-    event('I'); memcpy(id,original_id,SNAP_ID_BYTES);
+static const uint8_t virtual_id[SNAP_ID_BYTES] = {0,0,0,'S','D','V','S',1};
+bool snap_is_virtual_identity(const uint8_t *id) {
+    return memcmp(id,virtual_id,SNAP_ID_BYTES)==0 || id[0]==0xff;
+}
+uint16_t snap_word_count(const uint8_t *id) { return snap_is_virtual_identity(id)?0:SNAP_WORDS; }
+bool snap_virtual_identity_matches(const uint8_t *id, const snap_virtual_spec_t *spec) {
+    return spec->cart_type ? id[0]==0xff && id[1]==spec->cart_type && id[3]==spec->ram_code
+                           : !memcmp(id,virtual_id,SNAP_ID_BYTES);
+}
+static bool active_digest(snap_virtual_spec_t *spec) {
+    memset(spec->digest,42,SNAP_VIRTUAL_DIGEST_BYTES);
+    spec->cart_type=mcu_type;
+    spec->ram_code=mcu_type?3:0;
+    if (changed_digest && calls == 1) spec->digest[SNAP_VIRTUAL_DIGEST_BYTES-1] ^= 1;
+    return mcu_virtual;
+}
+static bool (*virtual_mode_identity)(snap_virtual_spec_t *) = active_digest;
+static snap_result_t hold_battery(void) { event('H'); return hold_status; }
+static snap_result_t resume_battery(void) { event('E'); return resume_status; }
+static snap_result_t (*virtual_prepare_battery_restore)(void) = hold_battery;
+static snap_result_t (*virtual_resume_after_restore)(void) = resume_battery;
+static snap_result_t query_identity(uint8_t *id) {
+    event('I'); memcpy(id,fpga_virtual?virtual_id:original_id,SNAP_ID_BYTES);
+    if (fpga_virtual && fpga_type) memcpy(id,(uint8_t[]){0xff,fpga_type,0,3,'D','V','S',2},SNAP_ID_BYTES);
     if (++calls == 2) {
         if (absent) return SNAP_UNSUPPORTED;
         if (swapped) id[7] ^= 1;
     }
     return SNAP_OK;
 }
-static snap_result_t select_transport(void) { event('T'); return SNAP_OK; }
+static snap_result_t select_transport(void) { event('T'); block_transport=!word_transport; return SNAP_OK; }
 static int mkdir(const char *path, int mode) { (void)path; (void)mode; ++made_dirs; return 0; }
 static snap_result_t command_wait(uint8_t op) {
     assert(op==CAPTURE || op==RESTORE); event(op==CAPTURE?'C':'R');
-    return op==CAPTURE?capture_status:SNAP_OK;
+    return op==CAPTURE?capture_status:restore_status;
 }
 static snap_result_t fetch_word(uint16_t i, uint8_t *word) { (void)i; (void)word; return SNAP_OK; }
+static snap_result_t verify_capture_header(const snap_virtual_spec_t *spec) {
+    assert(mcu_virtual == (spec != NULL));
+    event('P'); return header_status;
+}
 static snap_result_t stage_word(uint16_t i, uint8_t *word) { (void)i; (void)word; return SNAP_OK; }
 snap_result_t snap_slot_for_number(const char *dir, const uint8_t *id, unsigned number, bool load, snap_word_fn fn) {
-    (void)dir; assert(!memcmp(id,original_id,SNAP_ID_BYTES));
+    assert(!strcmp(dir,"/sd/SNAP"));
+    assert(!memcmp(id,original_id,SNAP_ID_BYTES));
     assert(number==expected_slot);
     assert(fn==(load?stage_word:fetch_word)); event('F'); return file_status;
 }
-static int esp_vfs_fat_sdcard_unmount(const char *path, sdmmc_card_t *card) {
-    (void)path; (void)card; event('U'); return unmount_fails?-1:ESP_OK;
+snap_result_t snap_virtual_slot_for_number(const char *dir, const snap_virtual_spec_t *spec,
+                                           unsigned number, bool load, snap_word_fn fn) {
+    assert(!strcmp(dir,"/sd/SNAPV"));
+    for (unsigned i=0;i<SNAP_VIRTUAL_DIGEST_BYTES;++i) assert(spec->digest[i]==42);
+    assert(spec->cart_type==mcu_type && spec->ram_code==(mcu_type?3:0));
+    assert(word_count==snap_virtual_word_count(spec->cart_type,spec->ram_code));
+    assert(number==expected_slot && fn==(load?stage_word:fetch_word));
+    event('V'); return file_status;
+}
+static int SDCard_Unmount(sdmmc_card_t *card) {
+    (void)card; event('U'); return unmount_fails?-1:ESP_OK;
 }
 '''
 operation_tests = r'''
@@ -268,13 +338,14 @@ static void check(bool load, const char *expected, snap_result_t result) {
     trace[0]=0; calls=made_dirs=0;
     assert(run(load,expected_slot,NULL)==result);
     assert(!strcmp(trace,expected));
-    assert(made_dirs==(load?0u:1u));
-    swapped=absent=unmount_fails=false;
-    capture_status=file_status=SNAP_OK;
+    assert(made_dirs==(!load && !mcu_virtual && strchr(trace,'C')?1u:0u));
+    swapped=absent=unmount_fails=mcu_virtual=fpga_virtual=changed_digest=word_transport=false;
+    mcu_type=fpga_type=0;
+    capture_status=header_status=file_status=hold_status=restore_status=resume_status=SNAP_OK;
 }
 int main(void) {
     for (expected_slot=1; expected_slot<=SNAP_SLOT_COUNT; ++expected_slot) {
-        check(false,"ITCIFU",SNAP_OK);
+        check(false,"ITCIPFU",SNAP_OK);
         check(true,"ITFUIR",SNAP_OK);
     }
     expected_slot=2;
@@ -283,12 +354,38 @@ int main(void) {
     swapped=true; check(true,"ITFUI",SNAP_WRONG);
     absent=true; check(true,"ITFUI",SNAP_UNSUPPORTED);
     capture_status=SNAP_HW; check(false,"ITCU",SNAP_HW);
+    header_status=SNAP_HW; check(false,"ITCIPU",SNAP_HW);
+    word_transport=true; check(false,"ITCIFU",SNAP_OK);
     unmount_fails=true; check(true,"ITFU",SNAP_IO);
     file_status=SNAP_INVALID; unmount_fails=true; check(true,"ITFU",SNAP_INVALID);
+    mcu_virtual=fpga_virtual=true; check(false,"ITCIPVU",SNAP_OK);
+    mcu_virtual=fpga_virtual=true; check(true,"ITVUIR",SNAP_OK);
+    mcu_virtual=fpga_virtual=changed_digest=true; check(true,"ITVUI",SNAP_WRONG);
+    mcu_virtual=fpga_virtual=changed_digest=true; check(false,"ITCIU",SNAP_WRONG);
+    mcu_virtual=true; check(true,"IU",SNAP_UNSUPPORTED);
+    fpga_virtual=true; check(false,"IU",SNAP_UNSUPPORTED);
+    mcu_virtual=fpga_virtual=word_transport=true; check(true,"ITU",SNAP_UNSUPPORTED);
+    mcu_virtual=fpga_virtual=true; mcu_type=3; check(true,"IU",SNAP_UNSUPPORTED);
+    mcu_virtual=fpga_virtual=true; mcu_type=3; fpga_type=0x1b; check(true,"IU",SNAP_UNSUPPORTED);
+    mcu_virtual=fpga_virtual=true; mcu_type=fpga_type=2; check(true,"ITVUIR",SNAP_OK);
+    mcu_virtual=fpga_virtual=true; mcu_type=fpga_type=3; check(false,"ITCIPVU",SNAP_OK);
+    mcu_virtual=fpga_virtual=true; mcu_type=fpga_type=0x1b; header_status=SNAP_HW;
+    check(false,"ITCIPU",SNAP_HW);
+    mcu_virtual=fpga_virtual=true; mcu_type=fpga_type=3; check(true,"ITVIHUIRE",SNAP_OK);
+    mcu_virtual=fpga_virtual=true; mcu_type=fpga_type=0x1b; check(true,"ITVIHUIRE",SNAP_OK);
+    mcu_virtual=fpga_virtual=true; mcu_type=fpga_type=3; hold_status=SNAP_IO; check(true,"ITVIHU",SNAP_IO);
+    mcu_virtual=fpga_virtual=true; mcu_type=fpga_type=3; unmount_fails=true; check(true,"ITVIHUE",SNAP_IO);
+    mcu_virtual=fpga_virtual=true; mcu_type=fpga_type=3; restore_status=SNAP_HW; check(true,"ITVIHUIRE",SNAP_HW);
+    mcu_virtual=fpga_virtual=true; mcu_type=fpga_type=3; resume_status=SNAP_LINK; check(true,"ITVIHUIRE",SNAP_LINK);
+    mcu_virtual=fpga_virtual=true; mcu_type=fpga_type=3; file_status=SNAP_INVALID; check(true,"ITVU",SNAP_INVALID);
     puts("PASS production save/load ordering: cartridge changed or missing after capture/at restore, unmount failure, file and capture errors");
+    puts("PASS virtual identity dispatch: full-digest mismatch, paired firmware guard, SPI-only path");
 }
 '''
-operations = "\n".join(function(n) for n in ("check_identity", "prepare_snapshot", "run"))
+target_definition = source[source.index("typedef struct {\n    uint8_t id[SNAP_ID_BYTES];"):
+                           source.index("static snap_result_t query_identity")]
+operations = target_definition + "\n".join(function(n) for n in (
+    "current_target", "check_identity", "prepare_snapshot", "run"))
 # Run the real request and worker entry points with a parked FreeRTOS task.
 # Competing UI/console requests can arrive before we let the worker start.
 request_stubs = r'''
@@ -299,27 +396,16 @@ request_stubs = r'''
 #include <stdio.h>
 #include <string.h>
 enum { pdPASS=1, ESP_OK=0, ESP_ERR_TIMEOUT=1, ESP_ERR_NOT_FOUND=2,
-       SDMMC_SLOT_FLAG_INTERNAL_PULLUP=1, GPIO_NUM_13=13 };
-typedef int TickType_t, esp_err_t, sdmmc_card_t, sdmmc_command_t;
-typedef esp_err_t (*transaction_fn)(int, sdmmc_command_t *);
-typedef struct { transaction_fn do_transaction; } sdmmc_host_t;
-typedef struct { int width, flags; } sdmmc_slot_config_t;
-typedef struct { bool format_if_mount_failed; int max_files; } esp_vfs_fat_sdmmc_mount_config_t;
-#define SDMMC_HOST_DEFAULT() ((sdmmc_host_t){0})
-#define SDMMC_SLOT_CONFIG_DEFAULT() ((sdmmc_slot_config_t){0})
-static transaction_fn sd_native_transaction;
+       ESP_ERR_INVALID_STATE=3 };
+typedef int TickType_t, esp_err_t, sdmmc_card_t;
 static int replies=1, create_ok=1;
 static atomic_uint transferred, started_tick, phase_started_tick, elapsed_ms, phase_elapsed_ms, fpga_result;
 static atomic_uint sd_last_command, sd_last_error, sd_mount_error;
+static atomic_uint sd_operation_reserved;
 static atomic_bool sd_responded;
 static _Atomic(const char *) phase;
-static esp_err_t sd_transaction(int slot, sdmmc_command_t *cmd) { (void)slot; (void)cmd; return 0; }
-static void gpio_pullup_en(int n) { (void)n; }
 static esp_err_t fake_mount;
-static esp_err_t esp_vfs_fat_sdmmc_mount(const char *path, sdmmc_host_t *host, sdmmc_slot_config_t *slot,
-    esp_vfs_fat_sdmmc_mount_config_t *options, sdmmc_card_t **card) {
-    (void)path; (void)host; (void)slot; (void)options; (void)card; return fake_mount;
-}
+static esp_err_t SDCard_Mount(sdmmc_card_t **card) { (void)card; return fake_mount; }
 static const char *esp_err_to_name(esp_err_t err) { (void)err; return "test"; }
 static TickType_t xTaskGetTickCount(void) { return 10; }
 static unsigned ticks_elapsed_ms(TickType_t now, TickType_t before) { return now-before; }
@@ -340,8 +426,15 @@ static snap_result_t mock_result;
 static uint8_t import_source[SNAP_ID_BYTES];
 static unsigned imports;
 static bool received_listing;
+static bool received_virtual_listing;
+static bool (*virtual_mode_identity)(snap_virtual_spec_t *);
 static snap_result_t list_snapshot_files(const char *base) { (void)base; received_listing=true; return mock_result; }
-static esp_err_t esp_vfs_fat_sdcard_unmount(const char *path,sdmmc_card_t *card) { (void)path; (void)card; return ESP_OK; }
+static snap_result_t list_virtual_snapshot_files(const char *base) {
+    assert(!strcmp(base, "/sd/SNAPV"));
+    received_virtual_listing = true;
+    return mock_result;
+}
+static esp_err_t SDCard_Unmount(sdmmc_card_t *card) { (void)card; return ESP_OK; }
 static snap_result_t identity(uint8_t id[SNAP_ID_BYTES]) { memcpy(id,(uint8_t[]){0x1b,3,3,0xca,1,2,3,4},8); return SNAP_OK; }
 snap_result_t snap_import_slots(const char *base,const uint8_t *old_id,const uint8_t *new_id) {
     (void)base; assert(!memcmp(old_id,(uint8_t[]){0x1b,3,3,0xca,5,6,7,8},8));
@@ -359,6 +452,9 @@ static void *contend(void *arg) {
 }
 int main(void) {
     assert(!Snapshot_Busy() && Snapshot_OperationSlot()==1);
+    assert(SDCard_TryReserveOperation());
+    assert(!Snapshot_StartSlot(false,2) && !Snapshot_Busy() && !parked_worker);
+    SDCard_ReleaseOperation();
     for(unsigned slot=1;slot<=SNAP_SLOT_COUNT;++slot) {
         assert(!strcmp(Snapshot_StatusForSlot(slot),"A: Save\nB: Load"));
         bool load=slot!=2; assert(Snapshot_StartSlot(load,slot));
@@ -391,9 +487,12 @@ int main(void) {
     cmd[2]=""; assert(report_snapshot(3,cmd)==1 && !parked_worker);
     cmd[1]="load"; assert(report_snapshot(2,cmd)==1 && !parked_worker);
     cmd[1]="files"; assert(!report_snapshot(2,cmd) && Snapshot_Busy());
-    assert(!Snapshot_StartSlot(false,1) && !Snapshot_ListFiles()); finish();
+    assert(!Snapshot_StartSlot(false,1) && !Snapshot_ListFiles() && !Snapshot_ListVirtualFiles()); finish();
     assert(received_listing && !Snapshot_Busy());
     assert(report_snapshot(3,cmd)==1 && !parked_worker);
+    cmd[2]="virtual"; assert(!report_snapshot(3,cmd) && Snapshot_Busy());
+    assert(!Snapshot_ListFiles()); finish();
+    assert(received_virtual_listing && !Snapshot_Busy());
     uint8_t old_id[]={0x1b,3,3,0xca,5,6,7,8};
     assert(Snapshot_Import(old_id)); old_id[7]=9;
     assert(!Snapshot_StartSlot(false,1) && !Snapshot_Import(old_id)); finish();
@@ -407,7 +506,9 @@ int main(void) {
 state_definition = source[source.index("enum { MSG_SAVING"):source.index("static atomic_uint transferred")]
 entry_points = "\n".join(function(n) for n in (
     "Snapshot_Busy", "Snapshot_Status", "Snapshot_OperationSlot", "Snapshot_StatusForSlot",
-    "worker", "start_operation", "Snapshot_StartSlot", "Snapshot_ListFiles", "Snapshot_Import", "Snapshot_Start"))
+    "SDCard_TryReserveOperation", "SDCard_ReleaseOperation",
+    "worker", "start_operation", "Snapshot_StartSlot", "Snapshot_ListFiles", "Snapshot_ListVirtualFiles",
+    "Snapshot_Import", "Snapshot_Start"))
 command = function("report_snapshot", (root / "main/main.c").read_text())
 for harness in (prefix + functions + tests, operation_stubs + operations + operation_tests,
                 request_stubs + state_definition + entry_points + command + request_tests):

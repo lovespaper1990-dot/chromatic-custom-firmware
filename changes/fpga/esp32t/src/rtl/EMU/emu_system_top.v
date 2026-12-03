@@ -3,6 +3,7 @@
 module emu_system_top
 (
     input snapshot_power_reset, input snap_supported, input [63:0] snap_identity,
+    input snap_ram_ready,
     output snap_request, output [13:0] snap_index, output snap_read,
     output [63:0] snap_out, input [63:0] snap_in, input snap_ack,
     input snap_cmd_toggle, input [6:0] snap_cmd, input [79:0] snap_cmd_data,
@@ -15,6 +16,44 @@ module emu_system_top
     input               xclk,
     input               reset_n,
     input               POWER_GOOD,
+    output              physical_snapshot_busy_h,
+    input               virtual_attempt_reset_h,
+    input               virtual_quiesce_h,
+    input               virtual_xreset,
+    output              virtual_quiesced_h,
+    output              virtual_core_reset_h,
+    input               virtual_enable,
+    input   [2:0]       virtual_mapper_select,
+    input               virtual_mbc1m,
+    input               virtual_mbc30,
+    input   [7:0]       virtual_cart_type,
+    input               virtual_has_ram,
+    input   [3:0]       virtual_ram_mask,
+    input   [8:0]       virtual_rom_mask,
+    input  [32:0]       virtual_rtc_time,
+    input               virtual_rtc_restore_write,
+    input   [2:0]       virtual_rtc_restore_address,
+    input  [15:0]       virtual_rtc_restore_data,
+    output [28:0]       virtual_rtc_state,
+    output              virtual_initialized,
+    output              virtual_save_dirty,
+    output              virtual_xrequest,
+    output              virtual_xread,
+    output [22:0]       virtual_xaddress,
+    output [15:0]       virtual_xwritedata,
+    output [10:0]       virtual_xlength,
+    input               virtual_xwrite_next,
+    input               virtual_xdone,
+    input               virtual_xread_valid,
+    input  [15:0]       virtual_xreaddata,
+    input               virtual_snapshot_request_toggle,
+    input   [6:0]       virtual_snapshot_block,
+    input   [15:0]      virtual_snapshot_sequence,
+    output              virtual_snapshot_ready,
+    output  [15:0]      virtual_snapshot_ready_sequence,
+    input               virtual_snapshot_qclk,
+    input   [9:0]       virtual_snapshot_qaddress,
+    output  [7:0]       virtual_snapshot_qdata,
     
     input               customPaletteEna,
     input [63:0]        paletteBGIn,
@@ -178,6 +217,7 @@ module emu_system_top
     wire sleep_savestate;
 
     wire ss_save, ss_load, ss_busy, ss_loaded, ss_abort, ss_active, ss_restart;
+    assign physical_snapshot_busy_h = ss_active || ss_busy;
     reg gbreset;
     wire DMA_on;
     wire cart_frozen;
@@ -185,7 +225,7 @@ module emu_system_top
                        snap_identity[63:56] == 8'h03;
     // The scanner excludes unsupported geometries and ambiguous multicarts.
     // Mapper type alone must never bypass that admission decision.
-    wire snapshot_mapper_enabled = POWER_GOOD && snap_supported && (mbc1_mapper ||
+    wire snapshot_mapper_enabled = POWER_GOOD && !virtual_enable && snap_supported && (mbc1_mapper ||
                          snap_identity[63:56] == 8'h19 || snap_identity[63:56] == 8'h1a ||
                          snap_identity[63:56] == 8'h1b);
     wire snapshot_cart_owner;
@@ -198,11 +238,12 @@ module emu_system_top
     wire [63:0] cart_state_out, ext_state_data;
     wire [9:0] ext_state_addr;
     wire ext_state_write, ext_state_reset;
+    wire game_power_good = POWER_GOOD || virtual_enable;
     reg [63:0] cart_state_staged = 0;
     // Extension register 63 (stream word 64) is unused by the GB core.
     // Stage it with the rest of the core and apply it only after a full load.
     always @(posedge hclk) begin
-        if (snapshot_power_reset || !POWER_GOOD || ext_state_reset)
+        if (snapshot_power_reset || !game_power_good || ext_state_reset)
             cart_state_staged <= 0;
         else if (ext_state_write && ext_state_addr == 10'd63)
             cart_state_staged <= ext_state_data;
@@ -215,14 +256,18 @@ module emu_system_top
     assign CART_WR = snapshot_cart_owner ? state_cart_wr : game_cart_wr;
     assign CART_DATA_DIR_E = snapshot_cart_owner ? state_cart_input_dir : game_cart_input_dir;
     // A core transfer waiting for VBlank must finish before entering standby.
-    wire standby_pause = standby && POWER_GOOD && !gbreset && !ss_active;
+    wire standby_pause = standby && game_power_good && !gbreset && !ss_active;
     wire freeze_cart = standby_pause | sleep_savestate | snapshot_cart_owner;
+    // Battery-save quiesce can hold the CPU at T2 with a serviced SD read
+    // still asserted. That read cannot clear until the snapshot releases it.
+    wire snapshot_read_held = virtual_enable && ss_active && sleep_savestate && virtual_quiesced_h;
     speedcontrol u_speedcontrol
     (
         .clk_sys     (hclk),
         .pause       (freeze_cart),
         .speedup     (1'b0),
-        .cart_act    (rd | wr | (freeze_cart && (DMA_on || !game_cart_wr || !game_cart_input_dir))),
+        .cart_act    ((rd && !snapshot_read_held) || wr ||
+                      (freeze_cart && (DMA_on || !game_cart_wr || !game_cart_input_dir))),
         .DMA_on      (1'b0),
         .ce          (ce),
         .ce_2x       (ce_2x),
@@ -248,7 +293,7 @@ module emu_system_top
     // cartridge in reset until the old core transfer has finished draining.
     reg drain_on_remove = 0;
     always @(posedge hclk) begin
-        if (!POWER_GOOD && ss_busy) drain_on_remove <= 1;
+        if (!game_power_good && ss_busy) drain_on_remove <= 1;
         else if (!ss_busy) drain_on_remove <= 0;
     end
     reg gbreset_ungated;
@@ -260,7 +305,25 @@ module emu_system_top
 
 
     // bring out the manufactured reset, will be used to generate black pixels
-    assign o_emulator_reset = gbreset;
+    reg virtual_enable_d;
+    reg [3:0] virtual_mode_reset_hold;
+    always @(posedge hclk or negedge reset_n) begin
+        if (!reset_n) begin
+            virtual_enable_d <= 1'b0;
+            virtual_mode_reset_hold <= 4'd0;
+        end else begin
+            virtual_enable_d <= virtual_enable;
+            if (virtual_enable != virtual_enable_d)
+                virtual_mode_reset_hold <= 4'hf;
+            else if (virtual_mode_reset_hold != 0)
+                virtual_mode_reset_hold <= virtual_mode_reset_hold - 1'b1;
+        end
+    end
+    wire virtual_mode_reset = virtual_mode_reset_hold != 0;
+    wire gbreset_effective = gbreset || virtual_attempt_reset_h ||
+        virtual_mode_reset || (virtual_enable && !virtual_initialized);
+    assign virtual_core_reset_h = gbreset_effective;
+    assign o_emulator_reset = gbreset_effective;
 
     always@(posedge hclk or negedge reset_n)
     begin
@@ -281,13 +344,13 @@ module emu_system_top
             // => using 3-state synchronizer = > safe to false path
             CART_RST_r1 <= latched_cart_rst_n;  
             CART_RST_r2 <= CART_RST_r1;
-            gbreset_ungated <= ~LCD_INIT_DONE ? 1'b1 : ~CART_RST_r2;
+            gbreset_ungated <= !LCD_INIT_DONE || (!CART_RST_r2 && !virtual_enable);
             if(~ce_2x_r1 & ce_2x & ce)
                 gbreset <= gbreset_ungated;
                 
             if (MENU_CLOSED & BTN_MENU & BTN_A & BTN_B & BTN_START & BTN_SEL) gbreset <= 1'd1;
             
-            if (~POWER_GOOD || drain_on_remove || restart_count != 0 || ss_restart) gbreset <= 1'b1;
+            if (!game_power_good || drain_on_remove || restart_count != 0 || ss_restart) gbreset <= 1'b1;
         end
     end
 
@@ -303,7 +366,7 @@ module emu_system_top
        .cart_frozen     (cart_frozen    ),
        .ce              (ce             ),
        .ce_2x           (ce_2x          ),
-       .gbreset         (gbreset        ), 
+       .gbreset         (gbreset_effective || virtual_enable), 
        .cpu_speed       (cpu_speed      ),
        .cpu_halt        (cpu_halt       ),
        .cpu_stop        (cpu_stop       ),
@@ -325,7 +388,7 @@ module emu_system_top
        .CART_WR         (game_cart_wr   ),
        .CART_DATA_DIR_E (game_cart_input_dir),
        .CART_DIN_r1     (CART_DIN_r1    ),
-       .snapshot_load  (ss_loaded), .snapshot_in(cart_state_staged),
+       .snapshot_load  (ss_loaded && !virtual_enable), .snapshot_in(cart_state_staged),
        .snapshot_out(cart_state_out)
     );
 
@@ -368,8 +431,40 @@ module emu_system_top
     wire bridge_req, bridge_read, bridge_done;
     wire [25:0] bridge_addr;
     wire [63:0] bridge_out;
+    // Admit only standard virtual MBC1/MBC5 and geometries which fit in the
+    // existing stream PSRAM aperture. Do not admit MBC1M, rumble or RTC.
+    wire virtual_rom_only = virtual_mapper_select == 0 &&
+                            virtual_cart_type == 0 && !virtual_has_ram &&
+                            virtual_rom_mask == 9'd1 && virtual_ram_mask == 0;
+    wire virtual_mbc1_supported = virtual_mapper_select == 3'd1 &&
+                                !virtual_mbc1m && !virtual_rom_mask[8:7] &&
+                                (virtual_cart_type == 8'h01 || virtual_cart_type == 8'h02 ||
+                                 virtual_cart_type == 8'h03);
+    wire virtual_mbc5_supported = virtual_mapper_select == 3'd4 &&
+                                !virtual_rom_mask[8] &&
+                                (virtual_cart_type == 8'h19 || virtual_cart_type == 8'h1a ||
+                                 virtual_cart_type == 8'h1b);
+    wire virtual_no_ram_type = virtual_cart_type == 8'h01 || virtual_cart_type == 8'h19;
+    wire virtual_snapshot_mapped = (virtual_mbc1_supported || virtual_mbc5_supported) &&
+        (virtual_no_ram_type ? !virtual_has_ram && virtual_ram_mask == 0 :
+                              virtual_has_ram && (virtual_ram_mask == 0 || virtual_ram_mask == 3));
+    wire [1:0] virtual_snapshot_ram_code =
+        {virtual_snapshot_mapped && virtual_has_ram, virtual_snapshot_mapped && virtual_ram_mask == 3};
+    wire virtual_snapshot_supported = snap_ram_ready && virtual_initialized &&
+                                      (virtual_rom_only || virtual_snapshot_mapped) &&
+                                      !gbreset_effective &&
+                                      !boot_rom_enabled;
+    wire [1:0] snapshot_ram_code = virtual_enable ? virtual_snapshot_ram_code : snap_identity[41:40];
+    wire [15:0] virtual_mapper_state;
+    wire virtual_mapper_load = virtual_enable && virtual_snapshot_mapped && ss_loaded;
+    wire virtual_sram_access, virtual_sram_write, virtual_sram_ready;
+    wire [14:0] virtual_sram_address;
+    wire [7:0] virtual_sram_out, virtual_sram_in;
+    wire [63:0] virtual_cart_state = virtual_snapshot_mapped ?
+        {16'hc509, virtual_cart_type, 6'd0, virtual_snapshot_ram_code, 16'd0, virtual_mapper_state} :
+        64'hc508000000000000;
     snapshot_mbc5 u_snapshot_mbc5 (
-        .clk(hclk), .reset(snapshot_power_reset || !POWER_GOOD),
+        .clk(hclk), .reset(snapshot_power_reset || !game_power_good),
         .enabled(snapshot_mapper_enabled), .mbc1(mbc1_mapper), .ram_code(snap_identity[47:40]),
         .active(ss_active), .abort(ss_abort), .restart_core(ss_restart),
         .core_req(SAVE_out_ena), .core_read(SAVE_out_rnw), .core_addr(SAVE_out_Adr),
@@ -379,12 +474,20 @@ module emu_system_top
         .game_addr(game_cart_a), .game_out(game_cart_out), .game_write_n(game_cart_wr),
         .cart_in(CART_D_IN), .take_bus(snapshot_cart_owner),
         .cart_addr(state_cart_a), .cart_out(state_cart_out), .cart_read_n(state_cart_rd),
-        .cart_write_n(state_cart_wr), .cart_cs_n(state_cart_cs), .cart_input_dir(state_cart_input_dir)
+        .cart_write_n(state_cart_wr), .cart_cs_n(state_cart_cs), .cart_input_dir(state_cart_input_dir),
+        .virtual_ram(virtual_enable && virtual_snapshot_ram_code[1]),
+        .virtual_access(virtual_sram_access), .virtual_write(virtual_sram_write),
+        .virtual_address(virtual_sram_address), .virtual_out(virtual_sram_out),
+        .virtual_in(virtual_sram_in), .virtual_ready(virtual_sram_ready)
     );
 
     snapshot_control #(.BULK(1)) u_snapshot_control (
-        .clk(hclk), .reset(snapshot_power_reset), .supported(snap_supported && !gbreset && !boot_rom_enabled),
-        .identity(snap_identity), .cmd_toggle(snap_cmd_toggle), .cmd(snap_cmd),
+        .clk(hclk), .reset(snapshot_power_reset),
+        .supported(virtual_enable ? virtual_snapshot_supported :
+                   snap_supported && !virtual_attempt_reset_h && !gbreset && !boot_rom_enabled),
+        .identity(snap_identity), .virtual_source(virtual_enable),
+        .virtual_type(virtual_cart_type), .virtual_ram_code(virtual_snapshot_ram_code),
+        .cmd_toggle(snap_cmd_toggle), .cmd(snap_cmd),
         .cmd_data(snap_cmd_data), .reply_toggle(snap_reply_toggle), .reply(snap_reply),
         .capture(ss_save), .restore(ss_load), .core_busy(ss_busy),
         .core_loaded(ss_loaded), .core_abort(ss_abort), .active(ss_active), .restart_core(ss_restart),
@@ -405,8 +508,82 @@ module emu_system_top
 
 
 
+    wire [7:0] virtual_cart_do;
+    wire virtual_cart_oe;
+    wire virtual_cart_wait;
+    wire cart_wr_pulse;
+    wire [31:0] virtual_rtc_timestamp;
+    wire [47:0] virtual_rtc_saved_time;
+    wire virtual_rtc_in_use;
+    wire core_ce_cpu = cpu_speed ? ce_2x : ce;
+
+    virtual_cart_runtime u_virtual_cart_runtime (
+        .hclk(hclk),
+        .xclk(xclk),
+        .hreset(~reset_n),
+        .xreset(virtual_xreset),
+        .enable(virtual_enable),
+        .quiesced(virtual_quiesced_h),
+        .mapper_select(virtual_mapper_select),
+        .mbc1m(virtual_mbc1m),
+        .mbc30(virtual_mbc30),
+        .cart_mbc_type(virtual_cart_type),
+        .has_ram(virtual_has_ram),
+        .ram_mask(virtual_ram_mask),
+        .rom_mask(virtual_rom_mask),
+        .rtc_time(virtual_rtc_time),
+        .rtc_restore_write(virtual_rtc_restore_write),
+        .rtc_restore_address(virtual_rtc_restore_address),
+        .rtc_restore_data(virtual_rtc_restore_data),
+        .ce_cpu(core_ce_cpu),
+        .cart_addr(a[14:0]),
+        .cart_a15(a[15]),
+        .cart_rd(rd),
+        .cart_wr_cycle(wr),
+        .cart_wr_pulse(cart_wr_pulse),
+        .cart_di(CART_DOUT),
+        .nCS(nCS),
+        .state_load(virtual_mapper_load),
+        .state_restart(ss_restart),
+        .state_data(cart_state_staged[15:0]), .state_out(virtual_mapper_state),
+        .sram_access(virtual_sram_access), .sram_write(virtual_sram_write),
+        .sram_address(virtual_sram_address), .sram_data(virtual_sram_out),
+        .sram_read_data(virtual_sram_in), .sram_ready(virtual_sram_ready),
+        .cart_do(virtual_cart_do),
+        .cart_oe(virtual_cart_oe),
+        .cart_wait(virtual_cart_wait),
+        .initialized(virtual_initialized),
+        .save_dirty(virtual_save_dirty),
+        .xrequest(virtual_xrequest),
+        .xread(virtual_xread),
+        .xaddress(virtual_xaddress),
+        .xwritedata(virtual_xwritedata),
+        .xlength(virtual_xlength),
+        .xwrite_next(virtual_xwrite_next),
+        .xdone(virtual_xdone),
+        .xread_valid(virtual_xread_valid),
+        .xreaddata(virtual_xreaddata),
+        .xsnapshot_request_toggle(virtual_snapshot_request_toggle),
+        .xsnapshot_block(virtual_snapshot_block),
+        .xsnapshot_sequence(virtual_snapshot_sequence),
+        .xsnapshot_ready(virtual_snapshot_ready),
+        .xsnapshot_ready_sequence(virtual_snapshot_ready_sequence),
+        .qclk(virtual_snapshot_qclk),
+        .qsnapshot_address(virtual_snapshot_qaddress),
+        .qsnapshot_data(virtual_snapshot_qdata),
+        .rtc_timestamp(virtual_rtc_timestamp),
+        .rtc_saved_time(virtual_rtc_saved_time),
+        .rtc_in_use(virtual_rtc_in_use)
+    );
+
+    assign virtual_rtc_state = virtual_rtc_saved_time[28:0];
+
+    wire [7:0] selected_cart_do = virtual_enable
+        ? virtual_cart_do : CART_DIN_r1;
+    wire selected_cart_oe = virtual_enable ? virtual_cart_oe : cart_oe;
+
     gb u_gb(
-        .reset(gbreset),
+        .reset(gbreset_effective),
 
         .clk_sys(hclk),
         .ce(ce),
@@ -430,9 +607,14 @@ module emu_system_top
         .ext_bus_a15(a[15]),
         .cart_rd(rd),
         .cart_wr(wr),
-        .cart_do(CART_DIN_r1),
+        .cart_do(selected_cart_do),
         .cart_di(CART_DOUT),
-        .cart_oe(cart_oe),
+        .cart_oe(selected_cart_oe),
+        .cart_wr_pulse(cart_wr_pulse),
+        .cart_wait(virtual_cart_wait),
+        .virtual_cart_mode(virtual_enable),
+        .virtual_quiesce(virtual_quiesce_h),
+        .virtual_quiesced(virtual_quiesced_h),
         .TSTATEo(TSTATEo),
         .TSTATE1(TSTATE1),
         .TSTATE2(TSTATE2),
@@ -495,7 +677,7 @@ module emu_system_top
 
         // savestates
         .increaseSSHeaderCount(1'd0),
-        .cart_ram_size(snap_identity[47:40]),
+        .cart_ram_size({6'd0, snapshot_ram_code}),
         .save_state(ss_save),
         .snapshot_busy(ss_busy), .snapshot_abort(ss_abort), .snapshot_active(ss_active),
         .load_state(ss_load),
@@ -506,7 +688,8 @@ module emu_system_top
         .SaveStateExt_Adr(ext_state_addr),
         .SaveStateExt_wren(ext_state_write),
         .SaveStateExt_rst(ext_state_reset),
-        .SaveStateExt_Dout(ext_state_addr == 10'd63 ? cart_state_out : 64'd0),
+        .SaveStateExt_Dout(ext_state_addr != 10'd63 ? 64'd0 :
+                          virtual_enable ? virtual_cart_state : cart_state_out),
         .SaveStateExt_load(ss_loaded),
 
         .Savestate_CRAMAddr(),     

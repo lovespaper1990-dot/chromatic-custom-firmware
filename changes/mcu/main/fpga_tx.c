@@ -17,7 +17,6 @@
 #include "low_batt_icon_ctl.h"
 #include "palette.h"
 #include "player_num.h"
-#include "bt_audio.h"
 #include "screen_transit_ctl.h"
 #include "silent.h"
 #include "style.h"
@@ -132,7 +131,7 @@ void FPGA_TxTask(void *arg)
             const uint16_t EnableScreenTransitionFix  = (uint16_t)(ScreenTransitCtl_GetState() == kScreenTransitCtlState_On);
             const uint16_t LowBattIconControl = (uint16_t)(LowBattIconCtl_GetState());
 
-            const uint16_t Payload = ( ((uint16_t)BT_IsStreaming() << 15) | (frame_blending << 1) | (color_correct << 2) | ismuted | (playernum << 4) | (EnableScreenTransitionFix << 12) | (IgnoreDiagonalInputs << 11) | (LowBattIconControl << 13));
+            const uint16_t Payload = ( (frame_blending << 1) | (color_correct << 2) | ismuted | (playernum << 4) | (EnableScreenTransitionFix << 12) | (IgnoreDiagonalInputs << 11) | (LowBattIconControl << 13));
             const size_t Size = SetupTxBuffer(TxBuffer, kTxCmd_SysCtrl, sizeof(Payload), (void*)&Payload);
             (void) uart_write_bytes(UART_NUM_1, TxBuffer, Size);
         }
@@ -288,3 +287,30 @@ static size_t SetupTxBuffer(uint8_t *const pBuffer, TxIDs_t eID, uint8_t Len, vo
 
     return MsgSize;
 }
+
+esp_err_t FPGA_Tx_PulseButtons(uint16_t Buttons)
+{
+    if ((Buttons & ~0x1ffu) != 0)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const uint16_t States[] = {Buttons, 0};
+    for (size_t i = 0; i < sizeof(States) / sizeof(States[0]); ++i)
+    {
+        uint8_t TxBuffer[7] = {0};
+        uint16_t State = States[i];
+        const size_t Size = SetupTxBuffer(TxBuffer, kTxCmd_PokeButton,
+                                          sizeof(State), &State);
+        if (Size == 0 ||
+            uart_write_bytes(UART_NUM_1, TxBuffer, Size) != (int)Size)
+        {
+            return ESP_FAIL;
+        }
+        esp_err_t result = uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(20));
+        if (result != ESP_OK) return result;
+        vTaskDelay(1);
+    }
+    return ESP_OK;
+}
+

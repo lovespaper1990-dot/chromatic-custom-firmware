@@ -7,19 +7,22 @@ module osd_snapshot_isolation_tb;
     always #7.45 xclk=~xclk;
     reg [3:0] pins=0;
     reg quad=0;
-    wire miso;
-    assign miso = quad ? pins[1] : 1'bz;
+    tri [3:0] bus_pins;
+    assign bus_pins[0] = pins[0];
+    assign bus_pins[3:1] = quad ? pins[3:1] : 3'bz;
     wire [31:0] address;
     wire [15:0] word_in, word_out;
     wire valid, osd, request;
     wire [22:0] destination;
-    QSPI_Slave spi(.QSPI_CLK(sclk), .QSPI_CS(cs), .QSPI_MOSI(pins[0]),
-        .QSPI_MISO(miso), .QSPI_WP(pins[2]), .QSPI_HD(pins[3]),
-        .AUD_MCLK(xclk), .AUDIO_ENABLE(1'b0), .WHEEL(7'd0), .LEFT(16'd0), .RIGHT(16'd0),
-        .qAddress(address), .qDataValid(valid), .qOsdWrite(osd), .qData(word_in),
+    QSPI_Slave spi(.QSPI_CLK(sclk), .QSPI_CS(cs), .QSPI_MOSI(bus_pins[0]),
+        .QSPI_MISO(bus_pins[1]), .QSPI_WP(bus_pins[2]), .QSPI_HD(bus_pins[3]),
+        .qAddress(address), .qDataValid(valid), .qMemoryWrite(osd), .qData(word_in),
+        .upload_permitted(1'b0), .upload_busy(1'b0), .upload_completed(8'd0),
+        .virtual_block_ready(1'b0), .virtual_block_sequence(16'd0),
+        .virtual_read_data(8'd0),
         .snapshot_miso(1'b0), .snapshot_drive(1'b0));
     mm_burst_write writer(.QSPI_CLK(sclk), .QSPI_CS(cs), .reset(reset),
-        .qAddress(address), .qDataValid(valid), .qOsdWrite(osd), .qData(word_in),
+        .qAddress(address), .qDataValid(valid), .qMemoryWrite(osd), .qData(word_in),
         .xClk(xclk), .xRdEn(advance), .xRamReady(ram_ready), .xDone(done),
         .xMcuReqWrite(request), .xDout(word_out), .xAddress(destination));
 

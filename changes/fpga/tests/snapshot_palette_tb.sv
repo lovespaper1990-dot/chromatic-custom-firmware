@@ -66,7 +66,7 @@ module snapshot_palette_tb;
     wire [7:0] cpu_q;
     wire [14:0] pixel;
 
-    video dut(
+    video dut(.dma_wait(1'b0), 
         .clk(clk), .reset(reset), .ce(ce), .ce_cpu(ce_2x), .isGBC(1'b1), .isGBC_mode(1'b1),
         .cpu_sel_oam(1'b0), .cpu_sel_reg(1'b1), .cpu_addr(cpu_addr), .cpu_wr(cpu_write),
         .cpu_di(cpu_data), .cpu_do(cpu_q), .customPaletteEna(1'b0), .gbc_color_temp(3'd0),

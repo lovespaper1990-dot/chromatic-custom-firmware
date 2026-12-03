@@ -9,13 +9,11 @@
 #include "status/fw.h"
 #include "status/brightness.h"
 #include "status/snapshot_menu.h"
-#include "status/headphones.h"
 #include "controls/dpad_ctl.h"
 #include "controls/hotkeys.h"
 #include "palette/gbc_color_temp.h"
 #include "palette/style.h"
 #include "display/color_correct_lcd.h"
-#include "display/color_correct_usb.h"
 #include "display/frameblend.h"
 #include "display/low_batt_icon_ctl.h"
 #include "display/screen_transit_ctl.h"
@@ -24,6 +22,7 @@
 #include "system/player_num.h"
 #include "system/serial_num.h"
 #include "osd.h"
+#include "rom_browser_ui.h"
 #include "osd_shared.h"
 #include "esp_log.h"
 
@@ -77,6 +76,18 @@ void OSD_Default_Init(lv_obj_t *const pScreen)
     CreateMenuPalette(pScreen);
     CreateMenuColorTemp(pScreen);
     CreateMenuSystem(pScreen);
+    static MenuTab_t SdGames = {
+        .Widget = {
+            .Name = "SD GAMES",
+            .fnDraw = RomBrowserUI_Draw,
+            .fnOnButton = RomBrowserUI_OnButton,
+            .fnOnTransition = RomBrowserUI_OnTransition,
+        },
+        .pImageDesc = &menu_system,
+    };
+    SdGames.Accent = lv_color_make(0xff, 0x33, 0x99);
+    if (MenuMgr_AddTab(kTabID_SDGames, &SdGames) != kOSD_Result_Ok)
+        ESP_LOGE(TAG, "SD games menu init failed");
 
     OSD_AddWidget(&Battery);
     OSD_AddWidget(&MenuMgr);
@@ -139,17 +150,6 @@ static void CreateMenuStatus(lv_obj_t *const pScreen)
         ESP_LOGE(TAG, "%s tab item init failed %d", SilentMode.Widget.Name, eResult);
         return;
     }
-
-    static TabItem_t Headphones = {
-        .Widget = {
-            .Name = "BLUETOOTH",
-            .fnDraw = Headphones_Draw,
-            .fnOnButton = Headphones_OnButton,
-            .fnOnTransition = Headphones_OnTransition,
-        },
-    };
-    if (Tab_AddItem(pList, &Headphones, pScreen) != kOSD_Result_Ok)
-        ESP_LOGE(TAG, "Bluetooth tab item init failed");
 
     static TabItem_t Snapshot = {.UsesStart = true, .Widget = {
         .Name = "SNAPSHOT", .fnDraw = SnapshotMenu_Draw,
@@ -216,21 +216,6 @@ static void CreateMenuDisplay(lv_obj_t *const pScreen)
         return;
     }
     #endif
-
-    static TabItem_t ColorCorrection_USB = {
-        .Widget = {
-            .Name = "STREAMING",
-            .fnDraw = ColorCorrectUSB_Draw,
-            .fnOnButton = ColorCorrectUSB_OnButton,
-            .fnOnTransition = ColorCorrectUSB_OnTransition,
-        },
-    };
-
-    if ((eResult = Tab_AddItem(pList, &ColorCorrection_USB, pScreen)) != kOSD_Result_Ok)
-    {
-        ESP_LOGE(TAG, "%s tab item init failed %d", ColorCorrection_USB.Widget.Name, eResult);
-        return;
-    }
 
     static TabItem_t ScreenTransitCtl = {
         .Widget = {

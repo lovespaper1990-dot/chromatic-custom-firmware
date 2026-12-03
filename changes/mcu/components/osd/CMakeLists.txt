@@ -16,8 +16,8 @@ idf_component_register(SRCS
                         "status/brightness.c"
                         "status/snapshot_menu.c"
                         "status/fw.c"
-                        "status/headphones.c"
                         "system/language.c"
+                        "system/rom_browser_ui.c"
                         "system/silent.c"
                         "system/serial_num.c"
                         "system/player_num.c"
@@ -29,4 +29,4 @@ idf_component_register(SRCS
                         "display/"
                         "system/"
                     REQUIRES battery common dlist menu_mgr
-                    PRIV_REQUIRES snapshot bt_audio esp_app_format settings console efuse)
+                    PRIV_REQUIRES snapshot esp_app_format settings console efuse)

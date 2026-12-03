@@ -1187,7 +1187,20 @@ begin
 	IntCycle_n <= not IntCycle;
 	IntE <= IntE_FF1;
 	IORQ <= IORQ_i;
-	Stop <= I_DJNZ;
+	-- Game Boy STOP is the unprefixed 0x10 opcode. Classify each source
+	-- before the opcode mux so the cartridge clock does not depend on the
+	-- high-fanout IR_muxed bus. Keep the same live-opcode timing at fetch.
+	gb_stop_decode : if Mode = 3 generate
+		signal live_is_stop, stored_is_stop : std_logic;
+	begin
+		live_is_stop <= '1' when to_bitvector(DInst) = x"10" else '0';
+		stored_is_stop <= '1' when to_bitvector(IR) = x"10" else '0';
+		Stop <= '0' when ISet /= "00" else
+				live_is_stop when updateIR = '1' else stored_is_stop;
+	end generate gb_stop_decode;
+	z80_stop_decode : if Mode /= 3 generate
+		Stop <= I_DJNZ;
+	end generate z80_stop_decode;
 
 -------------------------------------------------------------------------
 --

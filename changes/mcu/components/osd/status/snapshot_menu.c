@@ -61,13 +61,11 @@ OSD_Result_t SnapshotMenu_Button(Button_t button, ButtonState_t state, void *arg
     } else if (button == kButton_A) {
         if (confirm_load) confirm_load = false;
         else {
-            show_result = true;
-            Snapshot_StartSlot(false, selected_slot);
+            show_result = Snapshot_StartSlot(false, selected_slot);
         }
     } else if (button == kButton_B) {
         if (confirm_load) {
-            show_result = true;
-            Snapshot_StartSlot(true, selected_slot);
+            show_result = Snapshot_StartSlot(true, selected_slot);
         }
         confirm_load = !confirm_load;
     }

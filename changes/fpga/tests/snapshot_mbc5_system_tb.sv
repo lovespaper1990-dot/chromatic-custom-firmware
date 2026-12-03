@@ -5,10 +5,12 @@
 // cartridge are independent models. No game ROM or commercial save is needed.
 // USE_MANAGER=1 also exercises the board's actual edge-buffered request manager
 // and its 0x3800000 state address. USE_MANAGER=0 retains direct engine coverage.
-module snapshot_mbc5_system_tb #(parameter RAM_CODE = 3, parameter USE_MANAGER = 0, parameter MBC1 = 0);
-    localparam RAM_BYTES = RAM_CODE == 3 ? 32768 : 8192;
-    localparam WORDS = RAM_CODE == 3 ? 10341 : 7269;
-    localparam [63:0] IDENTITY = {MBC1 ? 16'h0303 : 16'h1b03, RAM_CODE[7:0], 40'h7d12345678};
+module snapshot_mbc5_system_tb #(parameter RAM_CODE = 3, parameter USE_MANAGER = 0,
+                                 parameter MBC1 = 0, parameter VIRTUAL = 0);
+    localparam RAM_BYTES = VIRTUAL ? 0 : RAM_CODE == 3 ? 32768 : 8192;
+    localparam WORDS = VIRTUAL ? 6309 : RAM_CODE == 3 ? 10341 : 7269;
+    localparam [63:0] IDENTITY = VIRTUAL ? 64'h0000005344565301 :
+                                 {MBC1 ? 16'h0303 : 16'h1b03, RAM_CODE[7:0], 40'h7d12345678};
     localparam [15:0] EXPECTED_MAPPER = MBC1 ? 16'h4600 : {1'b0, 2'b00, 4'd3, 9'h18e};
 
     reg clk = 0, mem_clk = 0, reset = 1, supported = 1;
@@ -33,7 +35,9 @@ module snapshot_mbc5_system_tb #(parameter RAM_CODE = 3, parameter USE_MANAGER =
     wire [4:0] ram_write;
     wire [7:0] ram_data;
     reg [63:0] live_regs [0:63], staged_regs [0:63];
-    wire [63:0] reg_readback = bus_addr == 32 ? 64'd0 : live_regs[bus_addr[5:0]];
+    wire [63:0] reg_readback = bus_addr == 32 ? 64'd0 :
+                               (VIRTUAL && bus_addr == 63) ? 64'hc508000000000000 :
+                                                            live_regs[bus_addr[5:0]];
     reg [7:0] wram [0:32767], vram [0:16383], oam [0:159], zram [0:127];
     reg [7:0] wram_q = 0, vram_q = 0, oam_q = 0, zram_q = 0;
     wire engine_save, engine_load;
@@ -98,6 +102,7 @@ module snapshot_mbc5_system_tb #(parameter RAM_CODE = 3, parameter USE_MANAGER =
         if (bus_write && ce2) $fatal(1, "CPU enabled during register staging");
         if ((|ram_write) && ce2) $fatal(1, "CPU enabled during RAM restore");
         if (take_bus && ce2) $fatal(1, "CPU enabled while snapshot owns cartridge");
+        if (VIRTUAL && take_bus) $fatal(1, "SD snapshot tried to own the physical cartridge");
     end
 
     wire mem_req, mem_read, mem_done;
@@ -150,7 +155,7 @@ module snapshot_mbc5_system_tb #(parameter RAM_CODE = 3, parameter USE_MANAGER =
     end
 
     snapshot_mbc5 bridge(
-        .clk(clk), .reset(reset), .enabled(1'b1), .mbc1(MBC1 != 0), .ram_code(RAM_CODE[7:0]),
+        .clk(clk), .virtual_ram(1'b0), .virtual_in(8'd0), .virtual_ready(1'b0), .reset(reset), .enabled(VIRTUAL == 0), .mbc1(MBC1 != 0), .ram_code(RAM_CODE[7:0]),
         .active(active), .abort(abort_state), .restart_core(restart),
         .core_req(raw_req), .core_read(raw_read),
         .core_addr(raw_addr), .core_out(raw_out), .core_done(raw_done), .core_in(core_in),
@@ -172,7 +177,7 @@ module snapshot_mbc5_system_tb #(parameter RAM_CODE = 3, parameter USE_MANAGER =
     reg [63:0] backing_in = 0;
     assign mem_in = backing_in;
     snapshot_control #(.STALL_BITS(14)) mailbox(
-        .clk(clk), .reset(reset), .supported(supported), .identity(IDENTITY),
+        .clk(clk), .virtual_type(8'd0), .virtual_ram_code(2'd0), .reset(reset), .supported(supported), .identity(IDENTITY), .virtual_source(VIRTUAL != 0),
         .cmd_toggle(command_toggle), .cmd(command_addr), .cmd_data(command_data),
         .reply_toggle(reply_toggle), .reply(reply), .capture(capture), .restore(restore),
         .core_busy(busy), .core_req(mem_req), .core_read(mem_read), .core_addr(mem_addr),
@@ -250,10 +255,11 @@ module snapshot_mbc5_system_tb #(parameter RAM_CODE = 3, parameter USE_MANAGER =
         repeat (32) tick();
     endtask
     task check_game;
-        if (physical_mapper !== EXPECTED_MAPPER || bridge.current_mapper !== EXPECTED_MAPPER)
+        if (!VIRTUAL && (physical_mapper !== EXPECTED_MAPPER || bridge.current_mapper !== EXPECTED_MAPPER))
             $fatal(1, "Mapper mismatch: physical %h mirror %h", physical_mapper, bridge.current_mapper);
         for (int i = 0; i < 64; i++)
-            if (i != 32 && live_regs[i] !== register_pattern(i)) $fatal(1, "Register %0d not restored", i);
+            if (i != 32 && (!VIRTUAL || i != 63) && live_regs[i] !== register_pattern(i))
+                $fatal(1, "Register %0d not restored", i);
         for (int i = 0; i < 32768; i++)
             if (wram[i] !== byte_pattern(0, i)) $fatal(1, "WRAM byte %0d not restored", i);
         for (int i = 0; i < 16384; i++)
@@ -273,7 +279,7 @@ module snapshot_mbc5_system_tb #(parameter RAM_CODE = 3, parameter USE_MANAGER =
         if (abort_state) abort_seen <= 1;
         if (loaded) begin
             commit_seen <= 1;
-            if (physical_mapper !== EXPECTED_MAPPER || take_bus)
+            if ((!VIRTUAL && physical_mapper !== EXPECTED_MAPPER) || take_bus)
                 $fatal(1, "State engine committed before mapper restoration/bus release");
         end
         if (await_restore_enable && commit_seen && ce2) begin
@@ -304,13 +310,15 @@ module snapshot_mbc5_system_tb #(parameter RAM_CODE = 3, parameter USE_MANAGER =
         repeat (8) tick(); reset = 0; repeat (8) tick();
         for (int i = 0; i < 64; i++) live_regs[i] = register_pattern(i);
         // Capture while RAM is disabled and a non-default 9-bit bank is selected.
-        set_mapper(MBC1 ? 9'h000 : 9'h18e, 4'd3, 1'b0);
-        if (physical_mapper !== EXPECTED_MAPPER || bridge.current_mapper !== EXPECTED_MAPPER)
+        if (!VIRTUAL) set_mapper(MBC1 ? 9'h000 : 9'h18e, 4'd3, 1'b0);
+        if (!VIRTUAL && (physical_mapper !== EXPECTED_MAPPER || bridge.current_mapper !== EXPECTED_MAPPER))
             $fatal(1, "Guest mapper writes not tracked");
         control(1, 1); finish_operation(); control(0, 0);
         if (cart_writes != 0) $fatal(1, "Capture changed battery RAM");
         check_game();
-        if (backing[0][63:32] !== 32'hb0ca || backing[33][15:0] !== EXPECTED_MAPPER)
+        if (backing[0][63:32] !== 32'hb0ca ||
+            (VIRTUAL ? (backing[64] !== 64'hc508000000000000 || backing[WORDS-1] !== 64'd0) :
+                       backing[33][15:0] !== EXPECTED_MAPPER))
             $fatal(1, "Header/mapper state missing from captured image");
         // CRAM input to gb_savestates is deliberately zero. These bytes must
         // have come from the physical bridge, across every supported RAM bank.
@@ -328,7 +336,7 @@ module snapshot_mbc5_system_tb #(parameter RAM_CODE = 3, parameter USE_MANAGER =
         for (int i = 0; i < 16384; i++) vram[i] = ~byte_pattern(1, i);
         for (int i = 0; i < 160; i++) oam[i] = ~byte_pattern(2, i);
         for (int i = 0; i < 128; i++) zram[i] = ~byte_pattern(3, i);
-        set_mapper(9'h001, 4'd1, 1'b1);
+        if (!VIRTUAL) set_mapper(9'h001, 4'd1, 1'b1);
         await_restore_enable = 1;
         control(2, 1); finish_operation(); control(0, 0);
         check_game();
@@ -339,7 +347,11 @@ module snapshot_mbc5_system_tb #(parameter RAM_CODE = 3, parameter USE_MANAGER =
         // supported can fall on cartridge validity or I/O policy failure;
         // keeping the model present exercises the recoverable abort path.
         control(1, 1);
-        while (!(take_bus && !state_rd_n && state_cart_addr[15:13] == 3'b101)) tick();
+        if (VIRTUAL) begin
+            while (!pending) tick();
+        end else begin
+            while (!(take_bus && !state_rd_n && state_cart_addr[15:13] == 3'b101)) tick();
+        end
         await_abort_enable = 1;
         supported = 0;
         while (!abort_seen) tick();
@@ -349,7 +361,10 @@ module snapshot_mbc5_system_tb #(parameter RAM_CODE = 3, parameter USE_MANAGER =
             $fatal(1, "Cancelled capture resumed unsafely or wrote cartridge RAM");
         if (USE_MANAGER && (manager_saves != 2 || manager_loads != 1))
             $fatal(1, "Manager did not emit exactly two captures and one restore");
-        $display("PASS: joint real state engine + MBC%0d + mailbox, %0d-byte physical RAM, all core memories and mapper before first CPU enable, safe capture abort (%0d backing requests, manager=%0d)", MBC1 ? 1 : 5, RAM_BYTES, backing_requests, USE_MANAGER);
+        if (VIRTUAL)
+            $display("PASS: SD ROM-only state engine and mailbox restore all core memories before guest resumes, no connector ownership, safe capture abort");
+        else
+            $display("PASS: joint real state engine + MBC%0d + mailbox, %0d-byte physical RAM, all core memories and mapper before first CPU enable, safe capture abort (%0d backing requests, manager=%0d)", MBC1 ? 1 : 5, RAM_BYTES, backing_requests, USE_MANAGER);
         $finish;
     end
     initial begin #40000000; $fatal(1, "Joint MBC5 snapshot timeout"); end

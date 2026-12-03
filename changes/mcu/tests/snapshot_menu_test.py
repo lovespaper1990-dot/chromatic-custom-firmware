@@ -36,7 +36,7 @@ test = r"""
 #include <string.h>
 #define KEY(b) (1U << kButton_##b)
 static lv_obj_t label;
-static bool visible = true, busy, last_load;
+static bool visible = true, busy, last_load, reject_request;
 static unsigned op = 1, calls, percent;
 static const char *idle = "A: Save\nB: Load", *status[4];
 
@@ -61,6 +61,7 @@ unsigned Snapshot_OperationSlot(void) { return op; }
 const char *Snapshot_StatusForSlot(unsigned n) { assert(n >= 1 && n <= 3); return status[n]; }
 bool Snapshot_StartSlot(bool load, unsigned n) {
     assert(!busy && n >= 1 && n <= 3);
+    if (reject_request) return false;
     ++calls; busy=true; last_load=load; op=n; status[n]=load ? "Loading..." : "Saving..."; return true;
 }
 static void frame(unsigned buttons) {
@@ -83,6 +84,9 @@ int main(void) {
     frame(KEY(Start)); frame(KEY(A)); slot(2); assert(calls==1 && op==2 && !last_load);
     frame(KEY(Start)|KEY(B)|KEY(A)); slot(2); assert(calls==1);
     busy=false; status[2]="Saved"; frame(0);
+    reject_request=true; frame(KEY(A));
+    assert(!strstr(label.text,OSD_Text("Saved")) && calls==1);
+    reject_request=false;
     frame(KEY(B)); confirm(true);
     frame(KEY(A)); confirm(false); assert(calls==1);
     frame(KEY(B)); frame(KEY(Start)); slot(3); confirm(false);

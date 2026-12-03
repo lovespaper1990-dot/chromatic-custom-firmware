@@ -22,7 +22,7 @@ module snapshot_palette_readback_tb;
     reg [7:0] palette[0:127];
     wire [63:0] readback;
 
-    video dut(
+    video dut(.dma_wait(1'b0), 
         .clk(1'b0), .reset(1'b0), .ce(1'b0), .ce_cpu(1'b0),
         .isGBC(1'b1), .isGBC_mode(1'b1), .SaveStateBus_Adr(address),
         .SaveStateBus_Din(64'd0), .SaveStateBus_wren(1'b0), .SaveStateBus_rst(1'b0),

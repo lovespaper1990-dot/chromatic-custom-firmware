@@ -12,11 +12,17 @@ module snapshot_control #(parameter STALL_BITS = 22, parameter DIAGNOSTICS = 0, 
     input mem_ack, input [63:0] mem_in, input core_loaded,
     output reg core_abort = 0, output reg restart_core = 0, output active,
     input [15:0] debug_flags,
-    input spi_clk, input spi_cs, input spi_mosi, output spi_miso, output spi_drive
+    input spi_clk, input spi_cs, input spi_mosi, output spi_miso, output spi_drive,
+    input virtual_source, input [7:0] virtual_type, input [1:0] virtual_ram_code
 );
-    // The cartridge probe gates supported mapper geometries before this mailbox.
-    wire [13:0] words = identity[47:40] == 3 ? 14'd10341 :
-                        identity[47:40] == 2 ? 14'd7269 : 14'd6309;
+    // The cartridge probe gates physical mapper geometries before this
+    // mailbox. Virtual ROM-only retains its original identity and format.
+    localparam [63:0] VIRTUAL_IDENTITY = 64'h0000005344565301;
+    wire [1:0] ram_code = virtual_source ? virtual_ram_code : identity[41:40];
+    wire [13:0] words = ram_code == 3 ? 14'd10341 :
+                        ram_code == 2 ? 14'd7269 : 14'd6309;
+    wire [63:0] virtual_identity = virtual_type == 0 ? VIRTUAL_IDENTITY :
+        {8'hff, virtual_type, 8'd0, 6'd0, virtual_ram_code, 32'h44565302};
     localparam IDLE=0, SAVING=1, LOADING=2;
     localparam NONE=0, CORE=1, READ=2, WRITE=3, DRAIN=4, BLOCK=5;
     reg [1:0] operation = IDLE;
@@ -39,8 +45,15 @@ module snapshot_control #(parameter STALL_BITS = 22, parameter DIAGNOSTICS = 0, 
     wire block_done, block_good, block_mem_req, block_mem_read;
     wire [6:0] block_offset;
     wire [63:0] block_word;
+    reg virtual_source_d = 0;
+    always @(posedge clk) virtual_source_d <= virtual_source;
+    // Never apply staged data left by the other cartridge source. A new SD
+    // ROM also deasserts virtual_source during the PREPARE reset sequence.
+    wire available = supported && virtual_source == virtual_source_d;
+    wire invalid_core_address = virtual_source && core_req && operation != IDLE &&
+        (core_addr[25:15] != 11'h700 || core_addr[0] || core_addr[14:1] >= words);
     wire work_pending = operation != IDLE || (!BULK && (owner == READ || owner == WRITE)) || block_pending;
-    wire failed = work_pending && (!supported || (&stall_count));
+    wire failed = work_pending && (!available || invalid_core_address || (&stall_count));
     assign active = operation != IDLE;
     wire [63:0] debug_payload = {debug_flags, debug_seen | debug_flags,
         mem_index, operation, owner, busy_seen, core_busy, memory_pending,
@@ -56,10 +69,12 @@ module snapshot_control #(parameter STALL_BITS = 22, parameter DIAGNOSTICS = 0, 
 
     generate if (BULK) begin : bulk_port
         snapshot_block_transfer transfer (
-            .clk(clk), .clear(reset || !supported || failed || block_clear),
+            .clk(clk), .clear(reset || !available || failed || block_clear),
             .prepare(block_prepare), .upload(block_upload), .commit(block_commit),
             .count(block_count), .check_header(block_index == 0),
             .check_cart_word(block_index == 0),
+            .virtual_source(virtual_source),
+            .virtual_type(virtual_type), .virtual_ram_code(virtual_ram_code),
             .done(block_done), .good(block_good), .mem_req(block_mem_req),
             .mem_read(block_mem_read), .offset(block_offset), .word(block_word),
             .mem_data(mem_in), .mem_done(block_mem_done), .sclk(spi_clk),
@@ -117,14 +132,14 @@ module snapshot_control #(parameter STALL_BITS = 22, parameter DIAGNOSTICS = 0, 
             core_abort <= operation != IDLE;
             restart_core <= operation == LOADING;
             if (!BULK && (owner == READ || owner == WRITE))
-                respond_status(owner == READ ? 8'h21 : 8'h22, supported ? 3 : 2);
-            if (block_pending) respond_status(block_command, supported ? 3 : 2);
+                respond_status(owner == READ ? 8'h21 : 8'h22, available ? 3 : 2);
+            if (block_pending) respond_status(block_command, available ? 3 : 2);
             block_pending <= 0;
             block_armed <= 0;
             owner <= memory_pending ? DRAIN : NONE;
             staged <= 0;
             next_word <= 0;
-            last_result <= supported ? 3 : 2;
+            last_result <= available ? 3 : 2;
             operation <= IDLE;
             busy_seen <= 0;
             stall_count <= 0;
@@ -132,7 +147,7 @@ module snapshot_control #(parameter STALL_BITS = 22, parameter DIAGNOSTICS = 0, 
             if (!work_pending || core_req || block_mem_req || (owner != NONE && !memory_pending))
                 stall_count <= 0;
             else stall_count <= stall_count + 1'b1;
-            if (!supported) begin
+            if (!available) begin
                 staged <= 0;
                 next_word <= 0;
                 block_armed <= 0;
@@ -152,7 +167,7 @@ module snapshot_control #(parameter STALL_BITS = 22, parameter DIAGNOSTICS = 0, 
                 if (core_loaded) loaded <= 1;
                 if (busy_seen && !core_busy) begin
                     if (operation == SAVING) begin
-                        staged <= supported && header_committed;
+                        staged <= available && header_committed;
                         if (!header_committed) begin
                             last_result <= 3;
                             if (DIAGNOSTICS) frozen_debug <= debug_payload;
@@ -180,7 +195,7 @@ module snapshot_control #(parameter STALL_BITS = 22, parameter DIAGNOSTICS = 0, 
                     end
                     WRITE: if (!BULK) begin
                         next_word <= mem_index + 1'b1;
-                        staged <= mem_index == words - 1 && supported;
+                        staged <= mem_index == words - 1 && available;
                         // The request index and payload remain held until this ACK.
                         reply <= {2'b00, mem_index, mem_out};
                         reply_toggle <= ~reply_toggle;
@@ -208,10 +223,10 @@ module snapshot_control #(parameter STALL_BITS = 22, parameter DIAGNOSTICS = 0, 
                 cmd_seen <= cmd_sync[1];
                 if (cmd == 7'h20) begin
                     case (cmd_data[7:0])
-                        0: respond_status(0, operation != IDLE ? 1 : supported ? last_result : 2);
+                        0: respond_status(0, operation != IDLE ? 1 : available ? last_result : 2);
                         1,2: begin
                             if (operation != IDLE || owner == DRAIN) respond_status(cmd_data[7:0], 5);
-                            else if (!supported) respond_status(cmd_data[7:0], 2);
+                            else if (!available) respond_status(cmd_data[7:0], 2);
                             else if (cmd_data[7:0] == 2 && !staged) respond_status(2, 4);
                             else begin
                                 block_clear <= 1;
@@ -236,9 +251,10 @@ module snapshot_control #(parameter STALL_BITS = 22, parameter DIAGNOSTICS = 0, 
                             end
                         end
                         3: begin
-                            if (!supported) respond_status(3, 2);
+                            if (!available) respond_status(3, 2);
                             else begin
-                                reply <= {16'hfff1, identity};
+                                if (virtual_source) reply <= {16'hfff1, virtual_identity};
+                                else reply <= {16'hfff1, identity};
                                 reply_toggle <= ~reply_toggle;
                             end
                         end
@@ -256,7 +272,7 @@ module snapshot_control #(parameter STALL_BITS = 22, parameter DIAGNOSTICS = 0, 
                     endcase
                 end else if (operation != IDLE || owner == DRAIN)
                     respond_status({1'b0,cmd}, 5);
-                else if (!supported)
+                else if (!available)
                     respond_status({1'b0,cmd}, 2);
                 else if (BULK && (cmd == 7'h21 || cmd == 7'h22))
                     // The advertised block protocol excludes legacy word I/O.

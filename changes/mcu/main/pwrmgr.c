@@ -1,8 +1,9 @@
 #include "snapshot.h"
+#include "virtual_cart.h"
+#include "rom_import.h"
 #include "pwrmgr.h"
 
 #include "board.h"
-#include "bt_audio.h"
 #include "button.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
@@ -68,7 +69,7 @@ void PwrMgr_Task(void *arg)
     {
         if (ulTaskNotifyTake(pdTRUE, portMAX_DELAY))
         {
-            if (BT_Busy() || Snapshot_Busy())
+            if (Snapshot_Busy() || VirtualCart_KeepAwake() || RomImport_KeepAwake())
             {
                 PwrMgr_IdleTimerPet();
                 continue;
@@ -87,6 +88,9 @@ void PwrMgr_Task(void *arg)
             // Configure the UART pin for wake up
             gpio_config(&WakeUpPin);
             gpio_wakeup_enable(PIN_NUM_UART_FROM_FPGA, GPIO_INTR_LOW_LEVEL);
+            // The UART driver still owns the pin mux. A host sends a CR
+            // before retrying INFO because the wake byte can be dropped.
+            gpio_wakeup_enable(PIN_NUM_UART_CONSOLE_RX, GPIO_INTR_LOW_LEVEL);
             vTaskDelay(pdMS_TO_TICKS(10));
             esp_sleep_enable_gpio_wakeup();
             vTaskDelay(pdMS_TO_TICKS(10));
@@ -95,14 +99,16 @@ void PwrMgr_Task(void *arg)
             ESP_LOGD(TAG, "Sleeping");
             uart_wait_tx_done(CONFIG_ESP_CONSOLE_UART_NUM, portMAX_DELAY);
 
-            esp_light_sleep_start();
+            bool slept = false;
+            if (!RomImport_KeepAwake()) slept = esp_light_sleep_start() == ESP_OK;
 
             ESP_LOGD(TAG, "Awake");
             uart_wait_tx_done(CONFIG_ESP_CONSOLE_UART_NUM, portMAX_DELAY);
 
-            // Update the brightness in the event hot-keys were used to adjust it.
-            // The Rx task will resume the Tx task once it receives the brightness level
-            FPGA_Rx_UseBrightnessReadback();
+            // For an FPGA wake, wait for brightness readback before sending settings.
+            // Console activity can wake the MCU without an FPGA status message.
+            if (slept && !RomImport_KeepAwake()) FPGA_Rx_UseBrightnessReadback();
+            else FPGA_Tx_Resume();
             FPGA_Rx_Resume();
         }
     }

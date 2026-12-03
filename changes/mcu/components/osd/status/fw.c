@@ -126,6 +126,8 @@ OSD_Result_t Firmware_Draw(void* arg)
             _Ctx.pMCUInfo = lv_label_create(_Ctx.pDetailsObj);
             lv_label_set_text(_Ctx.pMCUInfo, (const char*)_Ctx.AppFWVerStr);
             lv_obj_align(_Ctx.pMCUInfo, LV_ALIGN_TOP_LEFT, MCUVerOrigin.x, MCUVerOrigin.y);
+            lv_obj_set_width(_Ctx.pMCUInfo, DetailsSize.x - MCUVerOrigin.x);
+            lv_label_set_long_mode(_Ctx.pMCUInfo, LV_LABEL_LONG_SCROLL_CIRCULAR);
             lv_obj_add_style(_Ctx.pMCUInfo, OSD_GetStyleTextWhite(), LV_PART_MAIN);
         }
 
@@ -169,7 +171,7 @@ OSD_Result_t Firmware_Draw(void* arg)
         if (_Ctx.pFWInfo == NULL) 
         {
             _Ctx.pFWInfo = lv_label_create(_Ctx.pDetailsObj);
-            lv_label_set_text(_Ctx.pFWInfo, (const char*)_Ctx.ChromaticFWVerStr);
+            lv_label_set_text_static(_Ctx.pFWInfo, "v4.6-d7SD");
             lv_obj_align(_Ctx.pFWInfo, LV_ALIGN_TOP_LEFT, FWVerOrigin.x, FWVerOrigin.y);
             lv_obj_add_style(_Ctx.pFWInfo, OSD_GetStyleTextWhite(), LV_PART_MAIN);
         }

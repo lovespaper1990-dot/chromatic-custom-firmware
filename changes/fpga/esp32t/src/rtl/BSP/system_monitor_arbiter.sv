@@ -2,7 +2,8 @@
 module system_monitor_arbiter
 #(
     parameter   NUM_CH = 8,
-    parameter   REPLY_CH = 0
+    parameter   REPLY_CH = 0,
+    parameter   SECOND_REPLY_CH = 0
 )
 (
     input                            clk,
@@ -63,6 +64,12 @@ module system_monitor_arbiter
             if (!write_active && REPLY_CH != 0 && channelsDataRefreshRequest[REPLY_CH] &&
                 active_channel != REPLY_CH) begin
                 active_channel <= REPLY_CH;
+                write <= 1'b0;
+            end else if (!write_active && SECOND_REPLY_CH != 0 &&
+                         !channelsDataRefreshRequest[REPLY_CH] &&
+                         channelsDataRefreshRequest[SECOND_REPLY_CH] &&
+                         active_channel != SECOND_REPLY_CH) begin
+                active_channel <= SECOND_REPLY_CH;
                 write <= 1'b0;
             end else if((channelsDataRefreshRequest[active_channel] == 'd0) & arbiter_active)
             begin

@@ -3,7 +3,8 @@
 module snapshot_block_transfer (
     input clk, input clear,
     input prepare, input upload, input commit, input [7:0] count,
-    input check_header, input check_cart_word,
+    input check_header, input check_cart_word, input virtual_source,
+    input [7:0] virtual_type, input [1:0] virtual_ram_code,
     output reg done = 0, output reg good = 0,
     output reg mem_req = 0, output mem_read, output reg [6:0] offset = 0,
     output reg [63:0] word = 0, input [63:0] mem_data, input mem_done,
@@ -102,7 +103,11 @@ module snapshot_block_transfer (
             end
             WRITE_START: begin
                 if ((header_block && offset == 0 && word[63:32] != 32'hb0ca) ||
-                    (cart_word_block && offset == 64 && word[63:48] != 16'hc507)) begin
+                    (cart_word_block && offset == 64 &&
+                     (word[63:48] != (virtual_source ?
+                                      (virtual_type == 0 ? 16'hc508 : 16'hc509) : 16'hc507) ||
+                      (virtual_source && virtual_type != 0 &&
+                        word[47:16] != {virtual_type, 6'd0, virtual_ram_code, 16'd0})))) begin
                     done <= 1;
                     good <= 0;
                     state <= IDLE;

@@ -1,17 +1,19 @@
-// Queue complete 1024-byte menu rows in two banks of one dual-port RAM.
-// Each clock domain owns one end. Row metadata and pixels stay immutable
+// Queue 1024-byte menu rows and virtual cartridge uploads in two banks.
+// Each clock domain owns one end. Address, sequence and data stay immutable
 // from publication until the PSRAM controller finishes the entire burst.
 module mm_burst_write(
     input QSPI_CLK, input QSPI_CS, input reset,
-    input [31:0] qAddress, input qDataValid, input qOsdWrite, input [15:0] qData,
+    input [31:0] qAddress, input qDataValid, input qMemoryWrite, input [15:0] qData,
     input xClk, input xRdEn, input xRamReady, input xDone,
-    output reg xMcuReqWrite = 0, output [15:0] xDout, output [22:0] xAddress
+    output reg xMcuReqWrite = 0, output [15:0] xDout, output [22:0] xAddress,
+    output xUploadBusy, output reg [7:0] xUploadCompletionSequence = 0
 );
     reg write_bank = 0, read_bank = 0;
     reg [1:0] posted = 0, consumed = 0;
     reg [1:0] consumed_meta = 0, consumed_sync = 0;
     reg [1:0] posted_meta = 0, posted_sync = 0;
-    reg [5:0] row [0:1];
+    reg [12:0] page [0:1];
+    reg [7:0] sequence_id [0:1];
 
     // A hotplug reset can be shorter than either clock. Assert it immediately
     // in both domains and release only after two local clock edges.
@@ -48,7 +50,7 @@ module mm_burst_write(
 
     reg [8:0] write_index = 0, read_index = 0;
     reg frame_closed = 0;
-    wire valid_beat = !spi_reset && !QSPI_CS && qOsdWrite && qDataValid && !frame_closed;
+    wire valid_beat = !spi_reset && !QSPI_CS && qMemoryWrite && qDataValid && !frame_closed;
     wire space = posted[write_bank] == consumed_sync[write_bank];
     wire store = valid_beat && space;
     wire last = &write_index;
@@ -69,15 +71,17 @@ module mm_burst_write(
             posted <= 0;
             write_bank <= 0;
         end else if (store && last) begin
-            row[write_bank] <= qAddress[15:10];
+            page[write_bank] <= qAddress[22:10];
+            sequence_id[write_bank] <= qAddress[31:24];
             posted[write_bank] <= ~posted[write_bank];
             write_bank <= ~write_bank;
         end
     end
 
-    // Only an OSD header with row < 45 and low ten bits zero is admitted.
-    assign xAddress = {7'd0, row[read_bank], 10'd0};
+    // SPI classification has already limited posted pages to display or ROM/SRAM.
+    assign xAddress = {page[read_bank], 10'd0};
     reg busy = 0;
+    assign xUploadBusy = busy || posted_sync != consumed;
     wire fetch = xRdEn || xMcuReqWrite;
     always @(posedge xClk or posedge ram_reset) begin
         if (ram_reset) begin
@@ -88,6 +92,7 @@ module mm_burst_write(
             read_index <= 0;
             busy <= 0;
             xMcuReqWrite <= 0;
+            xUploadCompletionSequence <= 0;
         end else begin
             posted_meta <= posted;
             posted_sync <= posted_meta;
@@ -98,6 +103,8 @@ module mm_burst_write(
             end
             if (fetch) read_index <= read_index + 1'b1;
             if (busy && xDone) begin
+                if (sequence_id[read_bank] != 0)
+                    xUploadCompletionSequence <= sequence_id[read_bank];
                 consumed[read_bank] <= posted_sync[read_bank];
                 read_bank <= ~read_bank;
                 read_index <= 0;
