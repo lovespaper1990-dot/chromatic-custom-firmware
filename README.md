@@ -1,14 +1,41 @@
 # ModRetro Chromatic Custom Firmware · 定制固件
 
-**v4.6-d7S3.2 是非官方个人分享的开源测试版。** 支持从 microSD 启动兼容的 GB/GBC，增加标准 MBC1／非震动 MBC5 的三槽即时存档，并修复部分连续读档超时。已在 Mac 上完成 FPGA／ESP32 写入和真机验收。刷机前请备份普通存档、`SNAP` 和 `SNAPV`。
+**v4.6-d7S3.2 是非官方个人分享的开源测试固件。** 支持从 microSD 启动兼容的 GB/GBC，提供简体中文菜单和每款兼容游戏三个即时存档槽，并修复部分连续读档超时。
 
-**v4.6-d7S3.2 is an unofficial, open-source test release.** It adds a Simplified Chinese menu, GB/GBC loading from microSD, and three save-state slots per supported game, including selected standard MBC1 and non-rumble MBC5 configurations. The FPGA and ESP32 firmware were flashed from a Mac, and save states were tested on a physical Chromatic. Before flashing, back up your in-game saves and the `SNAP` and `SNAPV` folders.
+**v4.6-d7S3.2 is an unofficial, open-source test release for ModRetro Chromatic.** It adds GB/GBC loading from microSD, a Simplified Chinese menu, and three save-state slots per supported game. It fixes a timeout that could occur during consecutive restores.
 
-[d7S3.2 Downloads & Source / 下载与源码](https://github.com/lovespaper1990-dot/chromatic-custom-firmware/releases/tag/v4.6-d7S3.2) · [测试范围及免责](docs/4.6-d7S3.2-公开测试说明.md) · [给 AI 的安装说明](docs/4.6-d7S3.2-给AI的安装说明.md)
+[下载安装包与源码 / Downloads and source](https://github.com/lovespaper1990-dot/chromatic-custom-firmware/releases/tag/v4.6-d7S3.2)
 
-## d7S3.2 源码与构建
+## 安装与使用 / Install and use
 
-从发行页下载完整源码 tar.gz，或按标签递归检出 Git 子模块后应用定制文件。
+适用于带 ESP32、机内 microSD 卡座和 GW5A-25 FPGA 的 Chromatic EVT1 X2。刷机前请用读卡器备份普通存档以及卡上的 `SNAP` 和 `SNAPV`，再解压发行页的安装 ZIP 并运行对应刷机脚本。
+
+This build targets the Chromatic EVT1 X2 with an ESP32, an internal microSD slot, and a GW5A-25 FPGA. Use a card reader to back up your in-game saves and the `SNAP` and `SNAPV` folders. Then extract the installation ZIP from the release page and run the launcher for your OS.
+
+| 平台 / Platform | 刷机入口 / Launcher |
+| --- | --- |
+| macOS | `一键刷机-Mac.command` |
+| Windows x64 | `一键刷机-Windows.cmd` |
+
+| 操作 / Action | 中文 | English |
+| --- | --- | --- |
+| 启动游戏 / Launch a game | 把 GB/GBC 文件放进 FAT32 卡的 `ROMS` 文件夹，在「SD 游戏」用 A 启动。 | Place your GB/GBC files in the `ROMS` folder on a FAT32 card. Open **SD Games** and press A to launch. |
+| 即时存档 / Save state | 进入「主页 → 即时存档」。START 选槽，A 保存，按两次 B 读档。 | Open **HOME → SNAPSHOT**. Press START to choose a slot, A to save, or B twice to load. |
+| 待机 / Standby | 电源开关保持 ON。长按 MENU 待机，短按 MENU 唤醒。 | Keep the power switch ON. Hold MENU to enter standby and tap MENU to wake. |
+
+本版使用 Mac 完成 FPGA 和 ESP32 刷写及校验。MBC1 和 MBC5 原创诊断 ROM 共完成 12 次保存、18 次读档。更多游戏、多台设备、Windows 刷机和完整断电恢复仍需测试。
+
+The FPGA and ESP32 images were flashed and verified from a Mac. The MBC1 and MBC5 diagnostic ROMs completed 12 saves and 18 restores. Broader game and device coverage, Windows flashing, and recovery after a full power loss still need testing.
+
+- 测试范围与回退 / Testing and rollback. [中文](docs/4.6-d7S3.2-公开测试说明.md) · [English](docs/4.6-d7S3.2-release-notes.en.md)
+- 安装指引（含 AI） / Installation guide for users and AI assistants. [中文](docs/4.6-d7S3.2-给AI的安装说明.md) · [English](docs/4.6-d7S3.2-install-for-ai.en.md)
+- 测试免责 / Test firmware disclaimer. [中文](docs/免责声明.md) · [English](docs/disclaimer.en.md)
+
+## 源码与构建 / Source and build
+
+从发行页下载完整源码 tar.gz，或按标签递归检出 Git 子模块，再应用定制文件。
+
+Download the complete source tarball from the release page, or clone the tag with its submodules and apply the overlays.
 
 ```sh
 git clone --branch v4.6-d7S3.2 --recurse-submodules https://github.com/lovespaper1990-dot/chromatic-custom-firmware.git
@@ -17,11 +44,27 @@ cp -Rp changes/fpga/. fpga/
 cp -Rp changes/mcu/. mcu/
 ```
 
-FPGA 使用 Gowin FPGA Designer 1.9.12.04-1，对应 GW5A-EV25UG256CC1/I0 版本 A。设置 `GOWIN_SH` 或将 `gw_sh` 加入 PATH，运行 `./fpga/esp32t/build_evt1_x2.sh`。随附的构建配置使用 Place 1、Route 0、最大扇出 60。激活 ESP-IDF 5.3.0 后运行 `idf.py -C mcu build`。运行 `./verification/run.sh` 可重新执行主机及 FPGA 回归，需要 C 编译器、Python 3、Icarus Verilog 和 GHDL。
+FPGA 使用 Gowin FPGA Designer 1.9.12.04-1，对应 GW5A-EV25UG256CC1/I0 版本 A。设置 `GOWIN_SH` 或将 `gw_sh` 加入 PATH，运行 `./fpga/esp32t/build_evt1_x2.sh`。随附配置使用 Place 1、Route 0、最大扇出 60。激活 ESP-IDF 5.3.0 后运行 `idf.py -C mcu build`。主机和 FPGA 回归可运行 `./verification/run.sh`，需要 C 编译器、Python 3、Icarus Verilog 和 GHDL。
 
-## 早期发行版
+For the FPGA, use Gowin FPGA Designer 1.9.12.04-1 and target the GW5A-EV25UG256CC1/I0, revision A. Set `GOWIN_SH` or put `gw_sh` on PATH, then run `./fpga/esp32t/build_evt1_x2.sh`. The supplied configuration uses placement option 1, routing option 0, and a maximum fan-out of 60. Activate ESP-IDF 5.3.0 and run `idf.py -C mcu build` to build the MCU application. Run `./verification/run.sh` for the host and FPGA regression suites. They require a C compiler, Python 3, Icarus Verilog, and GHDL.
 
-[d7S1 下载与源码](https://github.com/lovespaper1990-dot/chromatic-custom-firmware/releases/tag/v4.6-d7S1) · [d7S1 测试说明](docs/4.6-d7S1-公开测试说明.md)
+## 早期发行版 / Earlier releases
+
+- v4.6-d7S1 首次公开 SD 游戏启动及早期 SD 快照。Introduced SD game loading and early SD save states. [发行页 / Release](https://github.com/lovespaper1990-dot/chromatic-custom-firmware/releases/tag/v4.6-d7S1) · [测试说明 / Test notes (中文)](docs/4.6-d7S1-公开测试说明.md)
+- v4.6-dev6.2-test 早期蓝牙版本，实体卡三槽存档。Earlier Bluetooth build with three save-state slots for supported physical cartridges. [发行页 / Release](https://github.com/lovespaper1990-dot/chromatic-custom-firmware/releases/tag/v4.6-dev6.2-test)
+
+<details>
+<summary>dev6.2 历史记录 / Archived dev6.2 overview</summary>
+
+### English summary
+
+This earlier public test build offered a Simplified Chinese menu, Bluetooth headphones, MENU standby, and three save-state slots on supported physical cartridges. On the bundled Tetris cartridge, saves took 0.99–1.12 seconds and restores took 1.45–1.46 seconds. Slot 3 restored after a full power cycle, and the owner confirmed that a recovered slot 2 returned to the earlier position. These results apply to dev6.2.
+
+Download and extract `Chromatic-4.6-dev6.2-test-install.zip`, then run the Mac or Windows launcher. Mac requires Python 3.9 or newer and Homebrew. The Windows x64 launcher can offer to set up winget and MSYS2 dependencies. Windows native flashing, more physical cartridges, and concurrent Bluetooth and save-state stress testing were outside the completed checks.
+
+In the **Home → Snapshot** menu, START selects the slot, A saves, and two B presses load. A cancels the load confirmation. Two generations per slot are kept under `SNAP` on FAT32 microSD. Keep the power switch ON during standby. A complete loss of power discards the standby state. Restoring a physical cartridge snapshot can restore the cartridge RAM as well, so back up native game saves before testing.
+
+The tested source baseline was `27c1b7c`. The FPGA setup timing margin was +0.002 ns. See the archived test notes for mapper limits, early save-ID migration, official rollback caveats, and licensing. [dev6.2 test notes (中文)](docs/4.6-dev6.2-test测试说明.md) · [GNU GPLv3](LICENSE)
 
 ## 既有 4.6-dev6.2-test 测试版
 
@@ -98,3 +141,5 @@ FPGA 使用 Gowin FPGA Designer 标准版 1.9.12.04-1，器件为 GW5A-EV25UG256
 验证需要 C 编译器、Python 3、Icarus Verilog 13 和 GHDL 6，运行 `./verification/run.sh`。设置 `SNAPSHOT_FULL_ROM=1` 可额外检查完整 8 MiB ROM 扫描。发布前同时检查综合接线、布线时序、镜像校验值和实机结果。[dev6.2 回归记录](verification/tests-dev6.2.log) · [dev6.2 时序报告](verification/evt1_x2-dev6.2-spi.tr)
 
 本项目沿用 ModRetro 固件仓库的 GNU GPLv3，中文点阵字体遵循 SIL Open Font License 1.1。上游版权和第三方许可声明继续适用。[GPLv3](LICENSE) · [字体许可](changes/mcu/components/fonts/OSD-CJK-LICENSE.txt)
+
+</details>
