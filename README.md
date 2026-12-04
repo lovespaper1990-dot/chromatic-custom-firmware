@@ -1,8 +1,10 @@
-# ModRetro Chromatic 定制固件
+# ModRetro Chromatic Custom Firmware · 定制固件
 
 **v4.6-d7S3.2 是非官方个人分享的开源测试版。** 支持从 microSD 启动兼容的 GB/GBC，增加标准 MBC1／非震动 MBC5 的三槽即时存档，并修复部分连续读档超时。已在 Mac 上完成 FPGA／ESP32 写入和真机验收。刷机前请备份普通存档、`SNAP` 和 `SNAPV`。
 
-[d7S3.2 下载与源码](https://github.com/lovespaper1990-dot/chromatic-custom-firmware/releases/tag/v4.6-d7S3.2) · [测试范围及免责](docs/4.6-d7S3.2-公开测试说明.md) · [给 AI 的安装说明](docs/4.6-d7S3.2-给AI的安装说明.md)
+**v4.6-d7S3.2 is an unofficial, open-source test release.** It adds a Simplified Chinese menu, GB/GBC loading from microSD, and three save-state slots per supported game, including selected standard MBC1 and non-rumble MBC5 cartridges. Installing the FPGA and ESP32 firmware and using save states were tested on a Chromatic with macOS. Before flashing, back up your in-game saves and the `SNAP` and `SNAPV` folders.
+
+[d7S3.2 Downloads & Source / 下载与源码](https://github.com/lovespaper1990-dot/chromatic-custom-firmware/releases/tag/v4.6-d7S3.2) · [测试范围及免责](docs/4.6-d7S3.2-公开测试说明.md) · [给 AI 的安装说明](docs/4.6-d7S3.2-给AI的安装说明.md)
 
 ## d7S3.2 源码与构建
 
